@@ -1,5 +1,7 @@
-﻿using System.Xml;
+using System.Xml;
 using System.Xml.Serialization;
+using System.Text;
+using System.Text.RegularExpressions;
 using UltraDES;
 
 namespace UltraDES2PLC;
@@ -12,6 +14,10 @@ public class PLCprogram
 
     public PLCprogram(DeterministicFiniteAutomaton[] sups, DeterministicFiniteAutomaton[] plants, Event[] events)
     {
+        ArgumentNullException.ThrowIfNull(sups);
+        ArgumentNullException.ThrowIfNull(plants);
+        ArgumentNullException.ThrowIfNull(events);
+
         ulong element = 0;
         var disablement = events.Where(e => e.IsControllable).ToDictionary(e => e, e => new HashSet<string>());
 
@@ -39,7 +45,7 @@ public class PLCprogram
                 var idState = element - 1;
 
 
-                foreach (var ev in evs) ladder.Add(LdContact(ev.ToString(), element++, [idState]));
+                foreach (var ev in evs) ladder.Add(LdContact(Identifier(ev.ToString()), element++, [idState]));
 
                 var idContacts = Enumerable.Range((int)idState + 1, (int)(element - idState) - 1)
                     .Select(i => (ulong)i).ToArray();
@@ -52,7 +58,7 @@ public class PLCprogram
             var transState = sup.Transitions.GroupBy(t => t.Origin)
                 .ToDictionary(g => g.Key, g => g.Select(t => t.Trigger).Where(e => e.IsControllable).ToArray());
             var supDisablement =
-                sup.States.ToDictionary(s => s, s => controllableEvents.Except(transState[s]).ToArray());
+                sup.States.ToDictionary(s => s, s => controllableEvents.Except(transState.GetValueOrDefault(s, [])).ToArray());
 
             foreach (var state in sup.States)
             foreach (var ev in supDisablement[state])
@@ -66,16 +72,14 @@ public class PLCprogram
             var ev = kvp.Key;
             var states = kvp.Value;
 
+            if (states.Count == 0) continue;
             ladder.Add(LdComment(element++));
             ladder.Add(LdVendor(element++));
 
-            var idIni = element - 1;
-
+            var firstContact = element;
             ladder.AddRange(states.Select(state => LdContact(state, element++, [0])));
-
-            var idContacts = Enumerable.Range((int)idIni, (int)(element - idIni)).Select(i => (ulong)i).ToArray();
-
-            ladder.Add(LdCoil("d_" + ev.Alias, storageModifierType.none, element++, idContacts));
+            var idContacts = Enumerable.Range((int)firstContact, states.Count).Select(i => (ulong)i).ToArray();
+            ladder.Add(LdCoil(Identifier("d_" + ev.Alias), storageModifierType.none, element++, idContacts));
         }
 
         ladder.Add(LdLabel("plants", element++));
@@ -98,20 +102,20 @@ public class PLCprogram
 
 
                 ladder.Add(ev.IsControllable
-                    ? LdContact("d_" + ev, element++, [idState], true)
-                    : LdContact("p_" + ev, element++, [idState]));
+                    ? LdContact(Identifier("d_" + ev), element++, [idState], true)
+                    : LdContact(Identifier("p_" + ev), element++, [idState]));
 
                 var idContacts = new[] { element - 1 };
 
                 if (ev.IsControllable)
                 {
-                    ladder.Add(LdCoil("p_" + ev, storageModifierType.none, element++, idContacts));
-                    ladder.Add(LdCoil(ev.ToString(), storageModifierType.none, element++, idContacts));
+                    ladder.Add(LdCoil(Identifier("p_" + ev), storageModifierType.none, element++, idContacts));
+                    ladder.Add(LdCoil(Identifier(ev.ToString()), storageModifierType.none, element++, idContacts));
                 }
                 else
                 {
-                    ladder.Add(LdCoil(ev.ToString(), storageModifierType.none, element++, idContacts));
-                    //ladder.Add(LdCoil("p_" + ev, storageModifierType.none, element++, idContacts));
+                    ladder.Add(LdCoil(Identifier(ev.ToString()), storageModifierType.none, element++, idContacts));
+                    //ladder.Add(LdCoil(Identifier("p_" + ev), storageModifierType.none, element++, idContacts));
                 }
 
                 ladder.Add(LdCoil(PlantState(d, i, plants), storageModifierType.set, element++, idContacts));
@@ -134,118 +138,151 @@ public class PLCprogram
         for (var i = 0; i < plants.Length; i++)
             ladder.Add(LdCoil(PlantState(plants[i].InitialState, i, plants), storageModifierType.set, element++, idStart));
 
-        ladder.Add(LdRightRail());
     }
 
     public string ProjectName { get; set; } = "ultrades.project";
     public string PouName { get; set; } = "DES_PRG";
 
-    private string SupState(AbstractState s, int k) => $"s{k:00}_" + s.ToString().Replace("|", "_");
-    private string PlantState(AbstractState s, int k, DeterministicFiniteAutomaton[] p) => $"{p[k]}_" + s.ToString().Replace("|", "_");//$"p{k:00}_" + s.ToString().Replace("|", "_");
+    private string SupState(AbstractState s, int k) => Identifier($"s{k:00}_{s}");
+    private string PlantState(AbstractState s, int k, DeterministicFiniteAutomaton[] p) => Identifier($"{p[k]}_{s}");
 
-    public void ToXMLFile(string path)
+    private static string Identifier(string value)
     {
-        CreateXMLProjet(variables.ToArray(), ladder.ToArray(), path);
+        var identifier = Regex.Replace(value.Normalize(), @"[^\p{L}\p{Nd}_]", "_");
+        if (identifier.Length == 0) return "unnamed";
+        return char.IsLetter(identifier[0]) || identifier[0] == '_' ? identifier : "_" + identifier;
     }
 
-    private void CreateXMLProjet(string[] variables, object[] ladder, string nomeProjeto)
+    /// <summary>Backwards-compatible alias for the portable PLCopen XML export.</summary>
+    public void ToXMLFile(string path) => ToPlcOpenXmlFile(path);
+
+    /// <summary>Writes portable PLCopen XML TC6 2.01 without vendor extensions.</summary>
+    public void ToPlcOpenXmlFile(string path, XmlExportOptions? options = null) =>
+        CreateXmlProject(path, options ?? new XmlExportOptions(), false);
+
+    /// <summary>Writes PLCopenXML with the metadata expected by CODESYS 3.x.</summary>
+    public void ToCodesysXmlFile(string path, XmlExportOptions? options = null) =>
+        CreateXmlProject(path, options ?? new XmlExportOptions(), true);
+
+    private void CreateXmlProject(string path, XmlExportOptions options, bool codesys)
     {
-        var pj = new project();
-        pj.fileHeader = new projectFileHeader
+        ArgumentException.ThrowIfNullOrWhiteSpace(path);
+        ArgumentNullException.ThrowIfNull(options);
+        var timestamp = (options.Timestamp ?? DateTime.UtcNow).ToUniversalTime();
+        var pj = new project
         {
-            companyName = "LACSED",
-            productName = "UltraDES",
-            productVersion = "1.0",
-            creationDateTime = DateTime.Now
-        };
-
-        pj.contentHeader = new projectContentHeader
-        {
-            name = ProjectName,
-            modificationDateTime = DateTime.Now
-        };
-        pj.contentHeader.coordinateInfo = new projectContentHeaderCoordinateInfo();
-        pj.contentHeader.coordinateInfo.fbd = new projectContentHeaderCoordinateInfoFbd();
-        pj.contentHeader.coordinateInfo.fbd.scaling = new projectContentHeaderCoordinateInfoFbdScaling
-        {
-            x = 1,
-            y = 1
-        };
-
-        pj.contentHeader.coordinateInfo.ld = new projectContentHeaderCoordinateInfoLD();
-        pj.contentHeader.coordinateInfo.ld.scaling = new projectContentHeaderCoordinateInfoLDScaling
-        {
-            x = 1,
-            y = 1
-        };
-
-        pj.contentHeader.coordinateInfo.sfc = new projectContentHeaderCoordinateInfoSfc();
-        pj.contentHeader.coordinateInfo.sfc.scaling = new projectContentHeaderCoordinateInfoSfcScaling
-        {
-            x = 1,
-            y = 1
-        };
-
-        pj.contentHeader.addData =
-        [
-            new addDataData
+            fileHeader = new projectFileHeader
             {
-                name = "http://www.3s-software.com/plcopenxml/projectinformation",
-                handleUnknown = addDataDataHandleUnknown.implementation,
-                Any = doc.CreateElement("ProjectInformation")
-            }
-        ];
-
-        pj.types = new projectTypes
-        {
-            dataTypes = []
+                companyName = options.CompanyName,
+                companyURL = options.CompanyUrl,
+                productName = options.ProductName,
+                productVersion = options.ProductVersion,
+                creationDateTime = timestamp,
+                contentDescription = options.ContentDescription
+            },
+            contentHeader = new projectContentHeader
+            {
+                name = ProjectName,
+                modificationDateTime = timestamp,
+                coordinateInfo = new projectContentHeaderCoordinateInfo
+                {
+                    fbd = new projectContentHeaderCoordinateInfoFbd
+                    {
+                        scaling = new projectContentHeaderCoordinateInfoFbdScaling { x = 1, y = 1 }
+                    },
+                    ld = new projectContentHeaderCoordinateInfoLD
+                    {
+                        scaling = new projectContentHeaderCoordinateInfoLDScaling { x = 1, y = 1 }
+                    },
+                    sfc = new projectContentHeaderCoordinateInfoSfc
+                    {
+                        scaling = new projectContentHeaderCoordinateInfoSfcScaling { x = 1, y = 1 }
+                    }
+                }
+            },
+            types = new projectTypes { dataTypes = [] },
+            instances = new projectInstances([])
         };
+
+        if (codesys)
+        {
+            pj.contentHeader.addData =
+            [
+                new addDataData
+                {
+                    name = "http://www.3s-software.com/plcopenxml/projectinformation",
+                    handleUnknown = addDataDataHandleUnknown.implementation,
+                    Any = doc.CreateElement("ProjectInformation")
+                }
+            ];
+        }
 
         var pou = new projectTypesPou
         {
-            name = PouName,
+            name = Identifier(PouName),
             pouType = pouType.program,
-            @interface = new projectTypesPouInterface()
-        };
-        pou.@interface.Items = new[] { new projectTypesPouInterfaceLocalVars() };
-        pou.@interface.Items[0].variable = variables.Select(n => new varListPlainVariable
-        {
-            name = n,
-            type = new dataType { ItemElementName = ItemChoiceType1.BOOL, Item = false }
-        }).ToArray();
-
-        pou.body = [new body()];
-        var ld = new bodyLD();
-
-        pou.body[0].Item = ld;
-        pou.body[0].ItemElementName = ItemChoiceType.LD;
-
-        ld.Items = ladder;
-
-        pj.types.pous = [pou];
-        pj.instances = new projectInstances([]);
-
-
-        var projectStructure = doc.CreateElement("ProjectStructure");
-        var objectElement = doc.CreateElement("Object");
-        objectElement.SetAttribute("Name", "PLC_PRG");
-        objectElement.SetAttribute("ObjectId", "41dd9df7-66e1-44a1-8afe-609cdf6d59c1");
-        projectStructure.AppendChild(objectElement);
-
-        pj.addData =
-        [
-            new addDataData
+            @interface = new projectTypesPouInterface
             {
-                name = "http://www.3s-software.com/plcopenxml/projectstructure",
-                handleUnknown = addDataDataHandleUnknown.discard,
-                Any = projectStructure
-            }
-        ];
+                Items =
+                [
+                    new projectTypesPouInterfaceLocalVars
+                    {
+                        variable = variables.OrderBy(n => n, StringComparer.Ordinal).Select(n => new varListPlainVariable
+                        {
+                            name = n,
+                            type = new dataType { ItemElementName = ItemChoiceType1.BOOL, Item = false }
+                        }).ToArray()
+                    }
+                ]
+            },
+            body =
+            [
+                new body
+                {
+                    Item = new bodyLD
+                    {
+                        Items = codesys
+                            ? ladder.ToArray()
+                            : ladder.Where(item => item is not bodyFBDVendorElement).ToArray()
+                    },
+                    ItemElementName = ItemChoiceType.LD
+                }
+            ]
+        };
+        pj.types.pous = [pou];
 
-        var serializer = new XmlSerializer(typeof(project));
+        if (codesys)
+        {
+            var projectStructure = doc.CreateElement("ProjectStructure");
+            var objectElement = doc.CreateElement("Object");
+            objectElement.SetAttribute("Name", Identifier(PouName));
+            objectElement.SetAttribute("ObjectId", StableObjectId(ProjectName, PouName).ToString("D"));
+            projectStructure.AppendChild(objectElement);
+            pj.addData =
+            [
+                new addDataData
+                {
+                    name = "http://www.3s-software.com/plcopenxml/projectstructure",
+                    handleUnknown = addDataDataHandleUnknown.discard,
+                    Any = projectStructure
+                }
+            ];
+        }
 
-        using StreamWriter fileWriter = new(nomeProjeto);
-        serializer.Serialize(fileWriter, pj);
+        var namespaces = new XmlSerializerNamespaces();
+        namespaces.Add(string.Empty, "http://www.plcopen.org/xml/tc6_0200");
+        namespaces.Add("xhtml", "http://www.w3.org/1999/xhtml");
+        namespaces.Add("xsi", "http://www.w3.org/2001/XMLSchema-instance");
+        var settings = new XmlWriterSettings { Encoding = new UTF8Encoding(false), Indent = true };
+        using var writer = XmlWriter.Create(path, settings);
+        new XmlSerializer(typeof(project)).Serialize(writer, pj, namespaces);
+    }
+
+    private static Guid StableObjectId(string projectName, string pouName)
+    {
+        var bytes = System.Security.Cryptography.SHA256.HashData(
+            Encoding.UTF8.GetBytes(projectName + "\0" + pouName));
+        return new Guid(bytes.AsSpan(0, 16));
     }
 
     private bodyFBDComment LdComment(ulong id) =>
@@ -321,14 +358,6 @@ public class PLCprogram
             variable = name
         };
     }
-
-    private bodyLDRightPowerRail LdRightRail() =>
-        new()
-        {
-            localId = 2147483646,
-            position = new position { x = 0, y = 0 },
-            connectionPointIn = new[] { new connectionPointIn() }
-        };
 
     private bodyFBDLabel LdLabel(string label, ulong id) =>
         new()
