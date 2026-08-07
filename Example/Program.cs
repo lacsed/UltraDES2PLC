@@ -1,4 +1,4 @@
-﻿using UltraDES;
+using UltraDES;
 using UltraDES2PLC;
 
 var s1 = new State("s1", Marking.Marked);
@@ -106,4 +106,5 @@ S.showAutomaton("Sup");
 var events = new[] { ep, cg, cp, sp_r, sp_f, see_f, see_r, sse_r, sed_r, sed_f, ssd_r, ee, ed, cf, ce, cd, spos };
 
 var plc = new PLCprogram(sups, plants, events);
-plc.ToXMLFile("SDiM.xml");
+plc.ToPlcOpenXmlFile("SDiM.plcopen.xml");
+plc.ToCodesysXmlFile("SDiM.codesys.xml");
