@@ -108,3 +108,4 @@ var events = new[] { ep, cg, cp, sp_r, sp_f, see_f, see_r, sse_r, sed_r, sed_f, 
 var plc = new PLCprogram(sups, plants, events);
 plc.ToPlcOpenXmlFile("SDiM.plcopen.xml");
 plc.ToCodesysXmlFile("SDiM.codesys.xml");
+plc.ToStructuredTextFile("SDiM.st");

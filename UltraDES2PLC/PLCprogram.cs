@@ -11,12 +11,19 @@ public class PLCprogram
     private readonly XmlDocument doc = new();
     private readonly List<object> ladder = new();
     private readonly HashSet<string> variables = new();
+    private readonly DeterministicFiniteAutomaton[] supervisors;
+    private readonly DeterministicFiniteAutomaton[] plants;
+    private readonly Event[] events;
 
     public PLCprogram(DeterministicFiniteAutomaton[] sups, DeterministicFiniteAutomaton[] plants, Event[] events)
     {
         ArgumentNullException.ThrowIfNull(sups);
         ArgumentNullException.ThrowIfNull(plants);
         ArgumentNullException.ThrowIfNull(events);
+
+        supervisors = sups;
+        this.plants = plants;
+        this.events = events;
 
         ulong element = 0;
         var disablement = events.Where(e => e.IsControllable).ToDictionary(e => e, e => new HashSet<string>());
@@ -158,13 +165,105 @@ public class PLCprogram
 
     /// <summary>Writes portable PLCopen XML TC6 2.01 without vendor extensions.</summary>
     public void ToPlcOpenXmlFile(string path, XmlExportOptions? options = null) =>
-        CreateXmlProject(path, options ?? new XmlExportOptions(), false);
+        CreateXmlProject(path, options ?? new XmlExportOptions());
 
-    /// <summary>Writes PLCopenXML with the metadata expected by CODESYS 3.x.</summary>
+    /// <summary>Writes standards-only PLCopenXML accepted by the CODESYS 3.x importer.</summary>
     public void ToCodesysXmlFile(string path, XmlExportOptions? options = null) =>
-        CreateXmlProject(path, options ?? new XmlExportOptions(), true);
+        CreateXmlProject(path, options ?? new XmlExportOptions());
 
-    private void CreateXmlProject(string path, XmlExportOptions options, bool codesys)
+    /// <summary>Returns an IEC 61131-3 Structured Text program accepted by CODESYS.</summary>
+    public string ToStructuredText()
+    {
+        var output = new StringBuilder();
+        var pouName = Identifier(PouName);
+        output.AppendLine($"PROGRAM {pouName}");
+        output.AppendLine("VAR");
+        foreach (var variable in variables.OrderBy(n => n, StringComparer.Ordinal))
+            output.AppendLine($"    {variable} : BOOL;");
+        output.AppendLine("END_VAR");
+        output.AppendLine();
+        output.AppendLine("(* Initialization *)");
+        output.AppendLine("IF START THEN");
+        for (var i = 0; i < supervisors.Length; i++)
+            output.AppendLine($"    {SupState(supervisors[i].InitialState, i)} := TRUE;");
+        for (var i = 0; i < plants.Length; i++)
+            output.AppendLine($"    {PlantState(plants[i].InitialState, i, plants)} := TRUE;");
+        output.AppendLine("END_IF;");
+
+        output.AppendLine();
+        output.AppendLine("(* Supervisor transitions *)");
+        for (var i = 0; i < supervisors.Length; i++)
+        {
+            var transitions = supervisors[i].Transitions.Where(t => t.Origin != t.Destination)
+                .GroupBy(t => (t.Origin, t.Destination)).ToArray();
+            for (var j = 0; j < transitions.Length; j++)
+            {
+                var transition = transitions[j];
+                var condition = string.Join(" OR ", transition.Select(t => Identifier(t.Trigger.ToString())));
+                var prefix = j == 0 ? "IF" : "ELSIF";
+                output.AppendLine($"{prefix} {SupState(transition.Key.Origin, i)} AND ({condition}) THEN");
+                output.AppendLine($"    {SupState(transition.Key.Destination, i)} := TRUE;");
+                output.AppendLine($"    {SupState(transition.Key.Origin, i)} := FALSE;");
+            }
+            if (transitions.Length != 0) output.AppendLine("END_IF;");
+        }
+
+        output.AppendLine();
+        output.AppendLine("(* Non-retentive event outputs *)");
+        foreach (var ev in events)
+            output.AppendLine($"{Identifier(ev.ToString())} := FALSE;");
+        foreach (var ev in events.Where(e => e.IsControllable))
+            output.AppendLine($"{Identifier("p_" + ev)} := FALSE;");
+
+        output.AppendLine();
+        output.AppendLine("(* Event disablement *)");
+        foreach (var ev in events.Where(e => e.IsControllable))
+        {
+            var disablingStates = new List<string>();
+            for (var i = 0; i < supervisors.Length; i++)
+            {
+                var enabled = supervisors[i].Transitions.GroupBy(t => t.Origin)
+                    .ToDictionary(g => g.Key, g => g.Select(t => t.Trigger).ToHashSet());
+                disablingStates.AddRange(supervisors[i].States
+                    .Where(state => !enabled.GetValueOrDefault(state, []).Contains(ev))
+                    .Select(state => SupState(state, i)));
+            }
+            if (disablingStates.Count != 0)
+                output.AppendLine($"{Identifier("d_" + ev.Alias)} := {string.Join(" OR ", disablingStates)};");
+        }
+
+        output.AppendLine();
+        output.AppendLine("(* Plant transitions; at most one transition per plant and scan *)");
+        for (var i = 0; i < plants.Length; i++)
+        {
+            var transitions = plants[i].Transitions.Where(t => t.Origin != t.Destination).ToArray();
+            for (var j = 0; j < transitions.Length; j++)
+            {
+                var (origin, trigger, destination) = transitions[j];
+                var request = trigger.IsControllable
+                    ? $"NOT {Identifier("d_" + trigger)}"
+                    : Identifier("p_" + trigger);
+                output.AppendLine($"{(j == 0 ? "IF" : "ELSIF")} {PlantState(origin, i, plants)} AND {request} THEN");
+                if (trigger.IsControllable)
+                    output.AppendLine($"    {Identifier("p_" + trigger)} := TRUE;");
+                output.AppendLine($"    {Identifier(trigger.ToString())} := TRUE;");
+                output.AppendLine($"    {PlantState(destination, i, plants)} := TRUE;");
+                output.AppendLine($"    {PlantState(origin, i, plants)} := FALSE;");
+            }
+            if (transitions.Length != 0) output.AppendLine("END_IF;");
+        }
+        output.AppendLine("END_PROGRAM");
+        return output.ToString();
+    }
+
+    /// <summary>Writes an IEC 61131-3 Structured Text source file using UTF-8 without a BOM.</summary>
+    public void ToStructuredTextFile(string path)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(path);
+        File.WriteAllText(path, ToStructuredText(), new UTF8Encoding(false));
+    }
+
+    private void CreateXmlProject(string path, XmlExportOptions options)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(path);
         ArgumentNullException.ThrowIfNull(options);
@@ -204,19 +303,6 @@ public class PLCprogram
             instances = new projectInstances([])
         };
 
-        if (codesys)
-        {
-            pj.contentHeader.addData =
-            [
-                new addDataData
-                {
-                    name = "http://www.3s-software.com/plcopenxml/projectinformation",
-                    handleUnknown = addDataDataHandleUnknown.implementation,
-                    Any = doc.CreateElement("ProjectInformation")
-                }
-            ];
-        }
-
         var pou = new projectTypesPou
         {
             name = Identifier(PouName),
@@ -241,33 +327,15 @@ public class PLCprogram
                 {
                     Item = new bodyLD
                     {
-                        Items = codesys
-                            ? ladder.ToArray()
-                            : ladder.Where(item => item is not bodyFBDVendorElement).ToArray()
+                        // CODESYS rejects incomplete proprietary addData payloads.  The
+                        // standard PLCopen representation is accepted by its importer.
+                        Items = ladder.Where(item => item is not bodyFBDVendorElement).ToArray()
                     },
                     ItemElementName = ItemChoiceType.LD
                 }
             ]
         };
         pj.types.pous = [pou];
-
-        if (codesys)
-        {
-            var projectStructure = doc.CreateElement("ProjectStructure");
-            var objectElement = doc.CreateElement("Object");
-            objectElement.SetAttribute("Name", Identifier(PouName));
-            objectElement.SetAttribute("ObjectId", StableObjectId(ProjectName, PouName).ToString("D"));
-            projectStructure.AppendChild(objectElement);
-            pj.addData =
-            [
-                new addDataData
-                {
-                    name = "http://www.3s-software.com/plcopenxml/projectstructure",
-                    handleUnknown = addDataDataHandleUnknown.discard,
-                    Any = projectStructure
-                }
-            ];
-        }
 
         var namespaces = new XmlSerializerNamespaces();
         namespaces.Add(string.Empty, "http://www.plcopen.org/xml/tc6_0200");
@@ -276,13 +344,6 @@ public class PLCprogram
         var settings = new XmlWriterSettings { Encoding = new UTF8Encoding(false), Indent = true };
         using var writer = XmlWriter.Create(path, settings);
         new XmlSerializer(typeof(project)).Serialize(writer, pj, namespaces);
-    }
-
-    private static Guid StableObjectId(string projectName, string pouName)
-    {
-        var bytes = System.Security.Cryptography.SHA256.HashData(
-            Encoding.UTF8.GetBytes(projectName + "\0" + pouName));
-        return new Guid(bytes.AsSpan(0, 16));
     }
 
     private bodyFBDComment LdComment(ulong id) =>
