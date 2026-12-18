@@ -396,3 +396,15 @@ FodyWeavers.xsd
 
 # JetBrains Rider
 *.sln.iml
+
+# Generated UltraDES2PLC example & test export artifacts
+output/
+Example/output/
+*.plcopen.xml
+*.codesys.xml
+*.st
+*.il
+*.cif
+*.fbt
+*.sys
+
