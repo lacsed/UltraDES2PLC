@@ -1,34 +1,170 @@
 # UltraDES2PLC
 
-Library to convert UltraDES supervisors and plants into an IEC 61131-3 ladder diagram.
+**UltraDES2PLC** is a .NET library that converts [UltraDES](https://github.com/lacsed/UltraDES) Supervisory Control Theory (SCT) models — modular or monolithic supervisors, plants, and controllable/uncontrollable events — into industrial PLC and discrete-event control artifacts across **7 target formats**.
 
-## XML export
+## Supported Target Formats
 
-Two export profiles are available:
+| # | Family | Format | Output Artifacts | `PLCprogram` Export Methods |
+|---|--------|--------|------------------|-----------------------------|
+| 1 | IEC 61131-3 | **LD** (Ladder Diagram) | Portable PLCopen XML TC6 2.01, CODESYS XML | `ToPlcOpenXml[File]`, `ToCodesysXml[File]`, `ToXMLFile` |
+| 2 | IEC 61131-3 | **ST** (Structured Text) | Standalone `.st`, Portable PLCopen XML, CODESYS XML | `ToStructuredText[File]`, `ToStructuredTextPlcOpenXml[File]`, `ToStCodesysXml[File]` |
+| 3 | IEC 61131-3 | **SFC** (Sequential Function Chart) | Portable PLCopen XML TC6 2.01, CODESYS XML | `ToSfcPlcOpenXml[File]`, `ToSfcCodesysXml[File]` |
+| 4 | IEC 61131-3 | **FBD** (Function Block Diagram) | Portable PLCopen XML TC6 2.01, CODESYS XML | `ToFbdPlcOpenXml[File]`, `ToFbdCodesysXml[File]` |
+| 5 | IEC 61131-3 | **IL** (Instruction List) | Standalone `.il` | `ToInstructionList[File]` |
+| 6 | IEC 61499 | **Function Blocks & System** | Basic Function Blocks (`.fbt` with ECC) + System (`.sys`) | `ToIec61499`, `ToIec61499Directory` |
+| 7 | Eclipse ESCET | **CIF 3.x** | Standalone `.cif` specification | `ToCif[File]` |
+
+- **IEC 61131-3 (LD, ST, SFC, FBD, IL)**: Ready for cyclic-scan PLCs, with full support for both graphical XML interchange and plain-text source files (UTF-8 without BOM).
+- **IEC 61499 (`.fbt` + `.sys`)**: Distributed event-driven architecture (following Leal et al., UDESC) generating one Basic Function Block (`BasicFB`) with an Execution Control Chart (`ECC`) per supervisor and plant, an `EventArbiter.fbt`, and a top-level `<System>` (`.sys`) wiring all event and data connections.
+- **Eclipse ESCET / CIF (`.cif`)**: Formal CIF 3.x specification of all controllable/uncontrollable events, plants, and supervisors, ready for formal verification, simulation, or downstream PLC code generation with Eclipse ESCET.
+
+---
+
+## PLCopen XML TC6 2.01 Export Profiles
+
+All four PLCopen-supported IEC 61131-3 languages (**LD**, **ST**, **SFC**, and **FBD**) can be exported in two distinct XML profiles:
+
+1. **Portable PLCopen XML TC6 2.01** (`ToPlcOpenXml*`, `ToStructuredTextPlcOpenXml*`, `ToSfcPlcOpenXml*`, `ToFbdPlcOpenXml*`):
+   - Emits a clean TC6 2.01 document with the program POU placed under `<types><pous>`.
+   - Contains **no vendor-specific `addData` extensions**, ensuring maximum portability across standards-compliant tools.
+   - `ToXMLFile(path)` remains available as a backwards-compatible alias for `ToPlcOpenXmlFile(path)`.
+
+2. **CODESYS V3.5 SP21 Patch 5 Profile** (`ToCodesysXml*`, `ToStCodesysXml*`, `ToSfcCodesysXml*`, `ToFbdCodesysXml*`):
+   - Emits a complete CODESYS PLCopenXML application structure containing:
+     - `Application` resource (`http://www.3s-software.com/plcopenxml/application`)
+     - Cyclic `MainTask` (`20 ms` interval, priority `1`) referencing the generated POU
+     - Program POU (`http://www.3s-software.com/plcopenxml/pou`)
+     - `Libraries` manager (`#IoStandard`, `#3SLicense`, `#CAA Device Diagnosis`, `#Standard`, `#BreakpointLogging` with standard placeholder redirection)
+     - `ProjectStructure` hierarchy with matching `ObjectId` GUIDs across `Application`, `Library Manager`, the POU, and `MainTask`
+   - Intended for direct import via **Project > Import PLCopenXML** in CODESYS V3.5 SP21 Patch 5 (not the proprietary binary `.project` format).
+
+Pass `XmlExportOptions` to either profile to customize `CompanyName`, `CompanyUrl`, `ProductName`, `ProductVersion`, `ContentDescription`, and the export `Timestamp`.
+
+---
+
+## Supervisory Control Theory (SCT) Implementation Techniques
+
+Translating event-driven DES supervisors onto cyclic-scan PLCs introduces classic semantic gaps (causality, simultaneous events, avalanche effect, and nondeterministic choice). UltraDES2PLC addresses these using established techniques from the SCT literature, all configurable via `PlcGenerationOptions`:
+
+### 6-Layer Architecture
+Based on Fabian & Hellgren (1998), Queiroz & Cury (2002), and Vieira et al., the default layered architecture (`UseLayeredArchitecture = true`) separates each PLC scan cycle into clear stages:
+- **Layer 0 — Initialization / Reset**: Initializes supervisor/plant states, event queue pointers, and outputs on `START`.
+- **Layer 1 — Input Conditioning & Edge Detection**: Converts physical sensor signals (`p_<event>`) into single-scan event pulses using `R_TRIG` / `F_TRIG` (in ST, FBD, IL, SFC) or native rising/falling edge contacts (in LD).
+- **Layer 2 — Bounded FIFO Event Queue / Latch**: Buffers simultaneous or causal uncontrollable events in a bounded ring buffer (`ev_queue` with `EventQueueCapacity` and overflow flag `ev_queue_overflow`) or event latches so no sensor edge is lost across scan cycles.
+- **Layer 3 — Modular Supervisor Disablement**: Computes disablement flags (`d_<event>`) across all modular supervisors; a controllable event is disabled if *any* supervisor whose alphabet contains it disables it in its current state.
+- **Layer 4 — Deterministic Event Arbitration**: Processes queued uncontrollable events first, then selects at most one enabled controllable event following a deterministic priority order (`ControllableEventPriority`), mitigating inexactness and nondeterministic choice.
+- **Layer 5 — Anti-Avalanche State Transitions**: Updates supervisor and plant state machines while guaranteeing at most one DES transition per scan cycle (`EnableAntiAvalanche = true`), preventing cascading multi-state jumps (the *avalanche effect*).
+- **Layer 6 — Output Actuation**: Maps fired controllable events to physical actuator outputs (`p_<event>`).
+
+### `PlcGenerationOptions` Reference
+
+| Property | Type | Default | Description |
+|----------|------|---------|-------------|
+| `UseLayeredArchitecture` | `bool` | `true` | Enables the full 6-layer SCT architecture (`false` generates a compact direct translation). |
+| `EnableEdgeDetection` | `bool` | `true` | Enables signal-to-event edge detection for uncontrollable events. |
+| `UncontrollableEdgeMode` | `EdgeTriggerMode` | `Rising` | Edge detection mode: `Rising` (`R_TRIG` / P-contact), `Falling` (`F_TRIG` / N-contact), or `Level`. |
+| `EnableEventQueue` | `bool` | `true` | Enables the bounded FIFO ring buffer / latching for simultaneous uncontrollable events. |
+| `EventQueueCapacity` | `int` | `16` | Capacity of the bounded FIFO event queue (must be `>= 1`). |
+| `EnableAntiAvalanche` | `bool` | `true` | Permits at most one DES transition per PLC scan cycle to prevent the avalanche effect. |
+| `ControllableEventPriority` | `IReadOnlyList<string>?` | `null` | Explicit deterministic priority order for controllable events (by event name/alias); remaining controllable events follow constructor order, then ordinal name order. |
+| `IncludeComments` | `bool` | `true` | Includes explanatory comments and layer headers in generated code and XML documents. |
+
+---
+
+## Usage Examples
+
+### Backwards-Compatible Usage
+
+Existing code using the 3-argument constructor and `ToXMLFile` continues to work unchanged:
 
 ```csharp
+using UltraDES;
+using UltraDES2PLC;
+
 var plc = new PLCprogram(supervisors, plants, events)
 {
     ProjectName = "MachineControl",
     PouName = "DES_PRG"
 };
 
-// Portable PLCopen XML TC6 2.01 (without vendor-specific addData).
-plc.ToPlcOpenXmlFile("MachineControl.plcopen.xml");
+// Backwards-compatible alias for Portable PLCopen XML TC6 2.01 (LD)
+plc.ToXMLFile("MachineControl.plcopen.xml");
 
-// PLCopenXML using only elements supported by the CODESYS importer.
+// CODESYS V3.5 SP21 Patch 5 LD XML & standalone Structured Text
 plc.ToCodesysXmlFile("MachineControl.codesys.xml");
-
-// IEC 61131-3 Structured Text, which can be imported or pasted into a POU.
 plc.ToStructuredTextFile("MachineControl.st");
 ```
 
-`ToXMLFile` remains available as a backwards-compatible alias for the portable
-PLCopen export. Pass `XmlExportOptions` to customize product metadata and the
-export timestamp.
+### Multi-Format Export with `PlcGenerationOptions`
 
-The CODESYS output deliberately contains no partial proprietary `addData`
-extensions, which caused CODESYS to reject the file. It is an interchange XML
-file intended for **Project > Import PLCopenXML**, not the proprietary binary
-`.project` format. As an alternative, `ToStructuredText()` returns the source as
-a string and `ToStructuredTextFile()` writes a UTF-8 (without BOM) `.st` file.
+```csharp
+using UltraDES;
+using UltraDES2PLC;
+
+var options = new PlcGenerationOptions
+{
+    UseLayeredArchitecture = true,
+    EnableEdgeDetection = true,
+    UncontrollableEdgeMode = EdgeTriggerMode.Rising,
+    EnableEventQueue = true,
+    EventQueueCapacity = 16,
+    EnableAntiAvalanche = true,
+    ControllableEventPriority = new[] { "ep", "cf", "ce", "cd", "ee", "ed" },
+    IncludeComments = true
+};
+
+var xmlOptions = new XmlExportOptions
+{
+    CompanyName = "LACSED",
+    ProductName = "UltraDES2PLC",
+    ProductVersion = "2.0"
+};
+
+var plc = new PLCprogram(supervisors, plants, events, options)
+{
+    ProjectName = "SDiM.project",
+    PouName = "SDiM_PRG"
+};
+
+// 1. Portable PLCopen XML TC6 2.01 (LD, ST, SFC, FBD)
+plc.ToPlcOpenXmlFile("output/SDiM.ld.plcopen.xml", xmlOptions);
+plc.ToStructuredTextPlcOpenXmlFile("output/SDiM.st.plcopen.xml", xmlOptions);
+plc.ToSfcPlcOpenXmlFile("output/SDiM.sfc.plcopen.xml", xmlOptions);
+plc.ToFbdPlcOpenXmlFile("output/SDiM.fbd.plcopen.xml", xmlOptions);
+
+// 2. CODESYS V3.5 SP21 Patch 5 XML (LD, ST, SFC, FBD)
+plc.ToCodesysXmlFile("output/SDiM.ld.codesys.xml");
+plc.ToStCodesysXmlFile("output/SDiM.st.codesys.xml");
+plc.ToSfcCodesysXmlFile("output/SDiM.sfc.codesys.xml");
+plc.ToFbdCodesysXmlFile("output/SDiM.fbd.codesys.xml");
+
+// 3. Raw IEC 61131-3 text formats (ST, IL)
+plc.ToStructuredTextFile("output/SDiM.st");
+plc.ToInstructionListFile("output/SDiM.il");
+
+// 4. IEC 61499 Basic Function Blocks (*.fbt) + System (*.sys)
+plc.ToIec61499Directory("output/iec61499");
+
+// 5. Eclipse ESCET / CIF 3.x specification
+plc.ToCifFile("output/SDiM.cif");
+```
+
+All export methods also have in-memory string/object counterparts (`ToPlcOpenXml()`, `ToCodesysXml()`, `ToStructuredText()`, `ToInstructionList()`, `ToIec61499()`, `ToCif()`, etc.).
+
+---
+
+## Building, Testing, and Running the Example
+
+Requires the [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0).
+
+```bash
+# Build the library, example, and test suite
+dotnet build UltraDES2PLC/UltraDES2PLC.sln
+
+# Run the automated test suite (format validation, XML/CODESYS schema checks,
+# IEC 61499 & CIF verification, backwards compatibility, and ST behavioral simulation)
+dotnet test UltraDES2PLC/UltraDES2PLC.sln --verbosity normal
+
+# Run the SDiM conveyor system example (exports all 7 formats into ./output/)
+dotnet run --project Example/Example.csproj
+```
