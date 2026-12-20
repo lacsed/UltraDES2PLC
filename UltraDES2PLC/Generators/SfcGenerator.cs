@@ -381,12 +381,21 @@ internal static class SfcGenerator
             }
             else
             {
-                for (var i = 0; i < model.UncontrollableEvents.Count; i++)
+                var selectable = new List<(DesEventModel Ev, string Condition)>();
+                foreach (var u in model.UncontrollableEvents)
                 {
-                    var u = model.UncontrollableEvents[i];
-                    sb.AppendLine($"{(i == 0 ? "IF" : "ELSIF")} {u.EdgeVar} THEN {model.ActiveEventVar} := {u.Id};");
+                    var plantExpr = StructuredTextGenerator.BuildPlantEligibilityExpression(model, u);
+                    if (plantExpr == "FALSE")
+                        continue;
+                    selectable.Add((u, plantExpr == "TRUE" ? u.EdgeVar! : $"{u.EdgeVar} AND {plantExpr}"));
                 }
-                sb.AppendLine("END_IF;");
+                for (var i = 0; i < selectable.Count; i++)
+                {
+                    var (u, cond) = selectable[i];
+                    sb.AppendLine($"{(i == 0 ? "IF" : "ELSIF")} {cond} THEN {model.ActiveEventVar} := {u.Id};");
+                }
+                if (selectable.Count > 0)
+                    sb.AppendLine("END_IF;");
             }
         }
 
@@ -409,7 +418,14 @@ internal static class SfcGenerator
                 sb.AppendLine($"    CASE {model.ActiveEventVar} OF");
                 foreach (var u in model.UncontrollableEvents)
                 {
-                    sb.AppendLine($"        {u.Id}: {u.EventVar} := TRUE; {model.TransitionFiredVar} := TRUE;");
+                    // Plant eligibility re-checked at dispatch (queued events may become ineligible).
+                    var plantExpr = StructuredTextGenerator.BuildPlantEligibilityExpression(model, u);
+                    if (plantExpr == "TRUE")
+                        sb.AppendLine($"        {u.Id}: {u.EventVar} := TRUE; {model.TransitionFiredVar} := TRUE;");
+                    else if (plantExpr != "FALSE")
+                        sb.AppendLine($"        {u.Id}: IF {plantExpr} THEN {u.EventVar} := TRUE; {model.TransitionFiredVar} := TRUE; END_IF;");
+                    else
+                        sb.AppendLine($"        {u.Id}: ; (* {u.RawName}: never enabled by all participating plants *)");
                 }
                 sb.AppendLine("    END_CASE;");
                 sb.AppendLine("END_IF;");
@@ -418,7 +434,14 @@ internal static class SfcGenerator
             {
                 foreach (var u in model.UncontrollableEvents)
                 {
-                    sb.AppendLine($"{u.EventVar} := {u.EdgeVar};");
+                    var plantExpr = StructuredTextGenerator.BuildPlantEligibilityExpression(model, u);
+                    var rhs = plantExpr switch
+                    {
+                        "TRUE" => u.EdgeVar!,
+                        "FALSE" => "FALSE",
+                        _ => $"{u.EdgeVar} AND {plantExpr}"
+                    };
+                    sb.AppendLine($"{u.EventVar} := {rhs};");
                 }
             }
         }

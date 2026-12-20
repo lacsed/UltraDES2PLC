@@ -230,14 +230,27 @@ internal static class StructuredTextGenerator
             {
                 if (comments)
                     sb.AppendLine("    (* Layer 2: Direct Uncontrollable Event Selection (Queue Disabled) *)");
-                for (var i = 0; i < model.UncontrollableEvents.Count; i++)
+                var selectable = new List<(DesEventModel Ev, string Condition)>();
+                foreach (var u in model.UncontrollableEvents)
                 {
-                    var u = model.UncontrollableEvents[i];
+                    // Synchronous plant eligibility: every plant having u in its alphabet must enable u.
+                    var plantExpr = BuildPlantEligibilityExpression(model, u);
+                    if (plantExpr == "FALSE")
+                        continue;
+
+                    var cond = plantExpr == "TRUE" ? u.EdgeVar! : $"{u.EdgeVar} AND {plantExpr}";
+                    selectable.Add((u, cond));
+                }
+
+                for (var i = 0; i < selectable.Count; i++)
+                {
+                    var (u, cond) = selectable[i];
                     var kw = i == 0 ? "IF" : "ELSIF";
-                    sb.AppendLine($"    {kw} {u.EdgeVar} THEN");
+                    sb.AppendLine($"    {kw} {cond} THEN");
                     sb.AppendLine($"        {model.ActiveEventVar} := {u.Id}; (* {u.RawName} *)");
                 }
-                sb.AppendLine("    END_IF;");
+                if (selectable.Count > 0)
+                    sb.AppendLine("    END_IF;");
             }
             sb.AppendLine();
         }
@@ -257,9 +270,27 @@ internal static class StructuredTextGenerator
             sb.AppendLine($"        CASE {model.ActiveEventVar} OF");
             foreach (var u in model.UncontrollableEvents)
             {
+                // Re-check plant eligibility at dispatch: a queued event may have been enqueued while
+                // eligible and be dequeued after the participating plants moved.
+                var plantExpr = BuildPlantEligibilityExpression(model, u);
                 sb.AppendLine($"            {u.Id}: (* {u.RawName} *)");
-                sb.AppendLine($"                {u.EventVar} := TRUE;");
-                sb.AppendLine($"                {model.TransitionFiredVar} := TRUE;");
+                if (plantExpr == "TRUE")
+                {
+                    sb.AppendLine($"                {u.EventVar} := TRUE;");
+                    sb.AppendLine($"                {model.TransitionFiredVar} := TRUE;");
+                }
+                else if (plantExpr != "FALSE")
+                {
+                    sb.AppendLine($"                IF {plantExpr} THEN");
+                    sb.AppendLine($"                    {u.EventVar} := TRUE;");
+                    sb.AppendLine($"                    {model.TransitionFiredVar} := TRUE;");
+                    sb.AppendLine($"                END_IF;");
+                }
+                else
+                {
+                    var note = comments ? $" (* {u.RawName} is never enabled by all participating plants *)" : string.Empty;
+                    sb.AppendLine($"                ;{note}");
+                }
             }
             sb.AppendLine("        END_CASE;");
             sb.AppendLine("    END_IF;");
@@ -380,7 +411,9 @@ internal static class StructuredTextGenerator
         AppendDisablementAssignments(sb, model, string.Empty);
         sb.AppendLine();
 
-        if (comments) sb.AppendLine("(* Plant transitions *)");
+        // Decide which events fire BEFORE any plant changes state, so that the eligibility of shared
+        // events is evaluated on the state snapshot at the beginning of the plant-transition phase.
+        if (comments) sb.AppendLine("(* Plant event decisions (evaluated on the current state snapshot) *)");
         foreach (var plant in model.Plants)
         {
             var transitions = plant.StateChangeTransitions;
@@ -392,6 +425,12 @@ internal static class StructuredTextGenerator
                 var req = tr.Trigger.IsControllable
                     ? $"NOT {tr.Trigger.DisableVar}"
                     : tr.Trigger.EdgeVar!;
+                // Shared events (controllable or uncontrollable) require every participating plant to enable them.
+                var otherPlantsExpr = BuildOtherPlantsEligibilityExpression(model, plant, tr.Trigger);
+                if (otherPlantsExpr == "FALSE")
+                    req = "FALSE";
+                else if (otherPlantsExpr != "TRUE")
+                    req = $"{req} AND {otherPlantsExpr}";
                 var kw = (j == 0 || !model.Options.EnableAntiAvalanche) ? "IF" : "ELSIF";
                 if (j > 0 && !model.Options.EnableAntiAvalanche)
                     sb.AppendLine("END_IF;");
@@ -399,6 +438,24 @@ internal static class StructuredTextGenerator
                 if (tr.Trigger.IsControllable)
                     sb.AppendLine($"    {tr.Trigger.SignalVar} := TRUE;");
                 sb.AppendLine($"    {tr.Trigger.EventVar} := TRUE;");
+            }
+            sb.AppendLine("END_IF;");
+        }
+        sb.AppendLine();
+
+        if (comments) sb.AppendLine("(* Plant transitions *)");
+        foreach (var plant in model.Plants)
+        {
+            var transitions = plant.StateChangeTransitions;
+            if (transitions.Count == 0) continue;
+
+            for (var j = 0; j < transitions.Count; j++)
+            {
+                var tr = transitions[j];
+                var kw = (j == 0 || !model.Options.EnableAntiAvalanche) ? "IF" : "ELSIF";
+                if (j > 0 && !model.Options.EnableAntiAvalanche)
+                    sb.AppendLine("END_IF;");
+                sb.AppendLine($"{kw} {tr.Origin.BoolVar} AND {tr.Trigger.EventVar} THEN");
                 sb.AppendLine($"    {plant.StateIntVar} := {tr.Destination.Index};");
                 sb.AppendLine($"    {tr.Destination.BoolVar} := TRUE;");
                 sb.AppendLine($"    {tr.Origin.BoolVar} := FALSE;");
@@ -462,6 +519,34 @@ internal static class StructuredTextGenerator
                 sb.AppendLine($"{indent}END_IF;");
             }
         }
+    }
+
+    /// <summary>
+    /// Eligibility conjunction over all plants that contain <paramref name="ev"/> in their alphabet,
+    /// excluding <paramref name="currentPlant"/> (whose enabling state is already tested by the caller's
+    /// origin-state contact). Returns "TRUE" when no other plant participates and "FALSE" when another
+    /// participating plant can never enable the event.
+    /// </summary>
+    internal static string BuildOtherPlantsEligibilityExpression(DesControlModel model, DesAutomatonModel currentPlant, DesEventModel ev)
+    {
+        var parts = new List<string>();
+        foreach (var req in model.PlantEligibilities[ev])
+        {
+            if (ReferenceEquals(req.Plant, currentPlant))
+                continue;
+            if (req.EnablingStates.Count == 0)
+                return "FALSE";
+            parts.Add(req.EnablingStates.Count == 1
+                ? req.EnablingStates[0].BoolVar
+                : "(" + string.Join(" OR ", req.EnablingStates.Select(s => s.BoolVar)) + ")");
+        }
+
+        return parts.Count switch
+        {
+            0 => "TRUE",
+            1 => parts[0],
+            _ => "(" + string.Join(" AND ", parts) + ")"
+        };
     }
 
     internal static string BuildPlantEligibilityExpression(DesControlModel model, DesEventModel ev)

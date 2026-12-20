@@ -164,6 +164,13 @@ internal sealed class DesControlModel
         DisablementStates = disablementMap;
 
         // 5. Compute Plant Eligibility for each event (which plants contain e, and in which states e is enabled).
+        //    Applied to controllable events (jointly with modular supervisor disablement) and, since the
+        //    shared-uncontrollable-event fix, also to uncontrollable events: an uncontrollable event may only
+        //    be dispatched when EVERY plant that has it in its alphabet is in a state with an outgoing
+        //    transition labeled by it (AND across participating plants, OR across each plant's enabling
+        //    states), exactly as in the synchronous parallel composition G1 || G2 || ... . This holds for a
+        //    single participating plant as well (an out-of-state sensor pulse must not advance supervisors
+        //    without the plant). With zero participating plants (e.g., supervisor-only events) there is no guard.
         var eligibilityMap = new Dictionary<DesEventModel, IReadOnlyList<PlantEventEligibility>>();
         foreach (var ev in Events)
         {

@@ -388,4 +388,117 @@ internal static class TestModels
 
         return new DesFixture(sups, plants, events);
     }
+
+    /// <summary>
+    /// Two plants PA and PB sharing BOTH the controllable event 'c' and the uncontrollable event 'u',
+    /// plus a supervisor that tracks the joint evolution.
+    /// <code>
+    /// PA: A0 -(c)-> A1 -(u)-> A2
+    /// PB: B0 -(rdy)-> B1 -(c)-> B2 -(prep)-> B3 -(u)-> B4
+    /// Sup: S0 -(rdy)-> S1 -(c)-> S2 -(prep)-> S3 -(u)-> S4,  S0 -(c)-> Sc (trap),  S2 -(u)-> Sx (trap)
+    /// </code>
+    /// 'rdy' (uncontrollable, PB only) moves PB to B1 where it enables 'c'.
+    /// 'prep' (uncontrollable, PB only, pulsed by the tests) moves PB from B2 to B3 where it enables 'u'.
+    /// Initially PA enables 'c' but PB (in B0) does not; after 'c', PA (in A1) enables 'u' but PB (in B2) does not.
+    /// The supervisor traps Sc/Sx make an unsynchronized firing of 'c' or 'u' observable.
+    /// </summary>
+    public static DesFixture CreateSharedEventsPlantsModel()
+    {
+        var A0 = new State("A0", Marking.Marked);
+        var A1 = new State("A1", Marking.Unmarked);
+        var A2 = new State("A2", Marking.Marked);
+
+        var B0 = new State("B0", Marking.Marked);
+        var B1 = new State("B1", Marking.Unmarked);
+        var B2 = new State("B2", Marking.Unmarked);
+        var B3 = new State("B3", Marking.Unmarked);
+        var B4 = new State("B4", Marking.Marked);
+
+        var rdy = new Event("rdy", Controllability.Uncontrollable);
+        var c = new Event("c", Controllability.Controllable);
+        var prep = new Event("prep", Controllability.Uncontrollable);
+        var u = new Event("u", Controllability.Uncontrollable);
+
+        var pa = new DeterministicFiniteAutomaton(
+            new Transition[]
+            {
+                (A0, c, A1),
+                (A1, u, A2)
+            },
+            A0,
+            "PA");
+
+        var pb = new DeterministicFiniteAutomaton(
+            new Transition[]
+            {
+                (B0, rdy, B1),
+                (B1, c, B2),
+                (B2, prep, B3),
+                (B3, u, B4)
+            },
+            B0,
+            "PB");
+
+        var S0 = new State("S0", Marking.Marked);
+        var S1 = new State("S1", Marking.Unmarked);
+        var S2 = new State("S2", Marking.Unmarked);
+        var S3 = new State("S3", Marking.Unmarked);
+        var S4 = new State("S4", Marking.Marked);
+        var Sc = new State("Sc", Marking.Unmarked);
+        var Sx = new State("Sx", Marking.Unmarked);
+
+        var sup = new DeterministicFiniteAutomaton(
+            new Transition[]
+            {
+                (S0, rdy, S1),
+                (S0, c, Sc),
+                (S1, c, S2),
+                (S2, u, Sx),
+                (S2, prep, S3),
+                (S3, u, S4)
+            },
+            S0,
+            "SharedSup");
+
+        return new DesFixture([sup], [pa, pb], [rdy, c, prep, u]);
+    }
+
+    /// <summary>
+    /// Supervisor-only uncontrollable event 'us' (no plant has it in its alphabet, so there is no plant
+    /// eligibility guard) together with plant PZ whose uncontrollable 'uz' is enabled only in z1.
+    /// </summary>
+    public static DesFixture CreateSupervisorOnlyUncontrollableModel()
+    {
+        var z0 = new State("z0", Marking.Marked);
+        var z1 = new State("z1", Marking.Unmarked);
+
+        var us = new Event("us", Controllability.Uncontrollable);
+        var w = new Event("w", Controllability.Controllable);
+        var uz = new Event("uz", Controllability.Uncontrollable);
+
+        var pz = new DeterministicFiniteAutomaton(
+            new Transition[]
+            {
+                (z0, w, z1),
+                (z1, uz, z0)
+            },
+            z0,
+            "PZ");
+
+        var t0 = new State("t0", Marking.Marked);
+        var t1 = new State("t1", Marking.Unmarked);
+        var sup = new DeterministicFiniteAutomaton(
+            new Transition[]
+            {
+                (t0, us, t1),
+                (t0, w, t0),
+                (t0, uz, t1),
+                (t1, us, t1),
+                (t1, w, t1)
+            },
+            t0,
+            "EdgeSup");
+
+        return new DesFixture([sup], [pz], [us, w, uz]);
+    }
 }
