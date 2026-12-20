@@ -95,17 +95,70 @@ var E4 = new DeterministicFiniteAutomaton(new Transition[]
 var plants = new[] { EC, ED, EP, EE };
 var specs = new[] { E2, E3, E4 };
 
-var sups = DeterministicFiniteAutomaton.LocalModularReducedSupervisor(plants,specs).ToArray();
-//var sups = new[] { DeterministicFiniteAutomaton.MonolithicSupervisor(plants, specs, true) };
+var sups = DeterministicFiniteAutomaton.LocalModularReducedSupervisor(plants, specs).ToArray();
+// var sups = new[] { DeterministicFiniteAutomaton.MonolithicSupervisor(plants, specs, true) };
 
-var S = sups[0];
-
-S.showAutomaton("Sup");
-
+// Optional GUI visualization (disabled by default so the example runs headlessly):
+// sups[0].ShowAutomaton("Sup");
 
 var events = new[] { ep, cg, cp, sp_r, sp_f, see_f, see_r, sse_r, sed_r, sed_f, ssd_r, ee, ed, cf, ce, cd, spos };
 
-var plc = new PLCprogram(sups, plants, events);
-plc.ToPlcOpenXmlFile("SDiM.plcopen.xml");
-plc.ToCodesysXmlFile("SDiM.codesys.xml");
-plc.ToStructuredTextFile("SDiM.st");
+// Configure Supervisory Control Theory (SCT) to PLC code generation options
+var options = new PlcGenerationOptions
+{
+    UseLayeredArchitecture = true,
+    EnableEdgeDetection = true,
+    UncontrollableEdgeMode = EdgeTriggerMode.Rising,
+    EnableEventQueue = true,
+    EventQueueCapacity = 16,
+    EnableAntiAvalanche = true,
+    ControllableEventPriority = new[] { "ep", "cf", "ce", "cd", "ee", "ed" },
+    IncludeComments = true
+};
+
+var plc = new PLCprogram(sups, plants, events, options)
+{
+    ProjectName = "SDiM.project",
+    PouName = "SDiM_PRG"
+};
+
+var outputDir = Path.GetFullPath("output");
+var iec61499Dir = Path.Combine(outputDir, "iec61499");
+Directory.CreateDirectory(outputDir);
+Directory.CreateDirectory(iec61499Dir);
+
+// 1. Portable PLCopen XML TC6 2.01 (LD, ST, SFC, FBD)
+plc.ToPlcOpenXmlFile(Path.Combine(outputDir, "SDiM.ld.plcopen.xml"));
+plc.ToStructuredTextPlcOpenXmlFile(Path.Combine(outputDir, "SDiM.st.plcopen.xml"));
+plc.ToSfcPlcOpenXmlFile(Path.Combine(outputDir, "SDiM.sfc.plcopen.xml"));
+plc.ToFbdPlcOpenXmlFile(Path.Combine(outputDir, "SDiM.fbd.plcopen.xml"));
+
+// 2. Ready-to-import CODESYS V3.5 SP21 Patch 5 XML (LD, ST, SFC, FBD)
+plc.ToCodesysXmlFile(Path.Combine(outputDir, "SDiM.ld.codesys.xml"));
+plc.ToStCodesysXmlFile(Path.Combine(outputDir, "SDiM.st.codesys.xml"));
+plc.ToSfcCodesysXmlFile(Path.Combine(outputDir, "SDiM.sfc.codesys.xml"));
+plc.ToFbdCodesysXmlFile(Path.Combine(outputDir, "SDiM.fbd.codesys.xml"));
+
+// 3. Raw IEC 61131-3 text formats (ST, IL)
+plc.ToStructuredTextFile(Path.Combine(outputDir, "SDiM.st"));
+plc.ToInstructionListFile(Path.Combine(outputDir, "SDiM.il"));
+
+// 4. IEC 61499 Basic Function Blocks (*.fbt) and System (*.sys)
+plc.ToIec61499Directory(iec61499Dir);
+
+// 5. Eclipse ESCET / CIF 3.x specification
+plc.ToCifFile(Path.Combine(outputDir, "SDiM.cif"));
+
+// Print concise summary of all generated files
+var generatedFiles = Directory.GetFiles(outputDir, "*", SearchOption.AllDirectories)
+    .OrderBy(path => path, StringComparer.Ordinal)
+    .ToArray();
+
+Console.WriteLine($"UltraDES2PLC — SDiM Conveyor System ({sups.Length} modular supervisors, {plants.Length} plants, {events.Length} events)");
+Console.WriteLine($"Generated {generatedFiles.Length} file(s) in {outputDir}:");
+foreach (var file in generatedFiles)
+{
+    var relativePath = Path.GetRelativePath(outputDir, file);
+    var sizeBytes = new FileInfo(file).Length;
+    Console.WriteLine($"  - {relativePath} ({sizeBytes:N0} bytes)");
+}
