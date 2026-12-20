@@ -180,7 +180,9 @@ internal static class Iec61499Generator
 
     private static XDocument BuildPlantFb(DesAutomatonModel plant, string dateStr)
     {
-        var plantControllable = plant.Alphabet.Where(e => e.IsControllable).ToArray();
+        // Eligibility outputs for every event in the plant alphabet: en_<c> for controllable events and
+        // en_<u> for uncontrollable events (used by the arbiter to enforce synchronous composition).
+        var plantAlphabetEvents = plant.Alphabet.ToArray();
 
         var eventInputs = new XElement("EventInputs",
             new XElement("Event", new XAttribute("Name", "INIT"), new XAttribute("Comment", "Initialize plant model")));
@@ -207,7 +209,7 @@ internal static class Iec61499Generator
                 new XAttribute("InitialValue", "0"),
                 new XAttribute("Comment", "Active plant state index")));
 
-        foreach (var c in plantControllable)
+        foreach (var c in plantAlphabetEvents)
         {
             var varName = $"en_{c.EventVar}";
             var initEnabled = plant.HasOutgoingEvent(plant.InitialState, c);
@@ -217,7 +219,7 @@ internal static class Iec61499Generator
                 new XAttribute("Name", varName),
                 new XAttribute("Type", "BOOL"),
                 new XAttribute("InitialValue", initEnabled ? "TRUE" : "FALSE"),
-                new XAttribute("Comment", $"Plant eligibility for controllable event {c.RawName}")));
+                new XAttribute("Comment", $"Plant eligibility for {(c.IsControllable ? "controllable" : "uncontrollable")} event {c.RawName}")));
         }
 
         var ecc = new XElement("ECC");
@@ -270,10 +272,10 @@ internal static class Iec61499Generator
         }
 
         var basicFb = new XElement("BasicFB", ecc);
-        basicFb.Add(BuildAlgorithm("ALG_INIT", BuildPlantStateAlgText(plant, plant.InitialState, plantControllable)));
+        basicFb.Add(BuildAlgorithm("ALG_INIT", BuildPlantStateAlgText(plant, plant.InitialState, plantAlphabetEvents)));
         foreach (var s in plant.States)
         {
-            basicFb.Add(BuildAlgorithm($"ALG_S{s.Index}", BuildPlantStateAlgText(plant, s, plantControllable)));
+            basicFb.Add(BuildAlgorithm($"ALG_S{s.Index}", BuildPlantStateAlgText(plant, s, plantAlphabetEvents)));
         }
 
         var fbType = new XElement("FBType",
@@ -298,11 +300,11 @@ internal static class Iec61499Generator
     private static string BuildPlantStateAlgText(
         DesAutomatonModel plant,
         DesStateModel state,
-        DesEventModel[] plantControllable)
+        DesEventModel[] plantAlphabetEvents)
     {
         var sb = new StringBuilder();
         sb.AppendLine($"STATE := {state.Index};");
-        foreach (var c in plantControllable)
+        foreach (var c in plantAlphabetEvents)
         {
             var enabled = plant.HasOutgoingEvent(state, c);
             sb.AppendLine($"en_{c.EventVar} := {(enabled ? "TRUE" : "FALSE")};");
@@ -350,9 +352,22 @@ internal static class Iec61499Generator
 
         foreach (var u in model.UncontrollableEvents)
         {
-            eventInputs.Add(new XElement("Event",
+            var inEvent = new XElement("Event",
                 new XAttribute("Name", $"IN_{u.EventVar}"),
-                new XAttribute("Comment", $"Uncontrollable sensor event {u.RawName}")));
+                new XAttribute("Comment", $"Uncontrollable sensor event {u.RawName}"));
+            eventInputs.Add(inEvent);
+
+            // Plant eligibility inputs for uncontrollable events (synchronous composition guard).
+            foreach (var plant in model.Plants.Where(p => p.AlphabetSet.Contains(u)))
+            {
+                var vName = $"en_{plant.CodeName}_{u.EventVar}";
+                inEvent.Add(new XElement("With", new XAttribute("Var", vName)));
+                inputVars.Add(new XElement("VarDeclaration",
+                    new XAttribute("Name", vName),
+                    new XAttribute("Type", "BOOL"),
+                    new XAttribute("InitialValue", "FALSE"),
+                    new XAttribute("Comment", $"Eligibility of {u.RawName} from {plant.RawName}")));
+            }
         }
 
         var eventOutputs = new XElement("EventOutputs",
@@ -439,10 +454,18 @@ internal static class Iec61499Generator
                     new XAttribute("Algorithm", algName),
                     new XAttribute("Output", $"OUT_{u.EventVar}"))));
 
+            var uncCondParts = model.Plants
+                .Where(p => p.AlphabetSet.Contains(u))
+                .Select(p => $"en_{p.CodeName}_{u.EventVar}")
+                .ToArray();
+            var uncCondition = uncCondParts.Length == 0
+                ? $"IN_{u.EventVar}"
+                : $"IN_{u.EventVar}[{string.Join(" AND ", uncCondParts)}]";
+
             ecc.Add(new XElement("ECTransition",
                 new XAttribute("Source", "IDLE"),
                 new XAttribute("Destination", stName),
-                new XAttribute("Condition", $"IN_{u.EventVar}"),
+                new XAttribute("Condition", uncCondition),
                 new XAttribute("x", x.ToString(CultureInfo.InvariantCulture)),
                 new XAttribute("y", "300")));
 
@@ -603,12 +626,9 @@ internal static class Iec61499Generator
                     new XAttribute("Source", $"Arbiter.OUT_{ev.EventVar}"),
                     new XAttribute("Destination", $"{plant.CodeName}.EV_{ev.EventVar}")));
 
-                if (ev.IsControllable)
-                {
-                    dataConns.Add(new XElement("Connection",
-                        new XAttribute("Source", $"{plant.CodeName}.en_{ev.EventVar}"),
-                        new XAttribute("Destination", $"Arbiter.en_{plant.CodeName}_{ev.EventVar}")));
-                }
+                dataConns.Add(new XElement("Connection",
+                    new XAttribute("Source", $"{plant.CodeName}.en_{ev.EventVar}"),
+                    new XAttribute("Destination", $"Arbiter.en_{plant.CodeName}_{ev.EventVar}")));
             }
         }
 

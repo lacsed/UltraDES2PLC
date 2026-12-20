@@ -174,7 +174,18 @@ internal static class FbdGenerator
 
         foreach (var u in model.UncontrollableEvents)
         {
+            // Synchronous composition: every plant having u in its alphabet must be in an enabling state.
+            var uncEligibilities = model.PlantEligibilities[u];
+            var uncImpossible = uncEligibilities.Any(e => e.EnablingStates.Count == 0);
+
             b.StartRow();
+            if (uncImpossible)
+            {
+                var falseIn = b.AddInVariable("FALSE", col: 0);
+                b.AddOutVariable(u.EventVar, falseIn, null, col: 2);
+                continue;
+            }
+
             var srcName = (model.Options.UseLayeredArchitecture && model.Options.EnableEventQueue)
                 ? u.LatchedVar!
                 : u.EdgeVar!;
@@ -195,6 +206,28 @@ internal static class FbdGenerator
                 var notPrior = b.AddOperatorBlock("NOT", col: 1, rowOffset: 2,
                     inputs: [("IN", priorIn, null)]);
                 andInputs.Add(("IN3", notPrior, "OUT"));
+            }
+
+            var eligRow = 3;
+            foreach (var elig in uncEligibilities)
+            {
+                if (elig.EnablingStates.Count == 1)
+                {
+                    var stIn = b.AddInVariable(elig.EnablingStates[0].BoolVar, col: 0, rowOffset: eligRow++);
+                    andInputs.Add(($"IN{andInputs.Count + 1}", stIn, null));
+                }
+                else
+                {
+                    var orStartRow = eligRow;
+                    var orInputs = new List<(string Param, ulong RefId, string? RefParam)>(elig.EnablingStates.Count);
+                    for (var i = 0; i < elig.EnablingStates.Count; i++)
+                    {
+                        var stIn = b.AddInVariable(elig.EnablingStates[i].BoolVar, col: 0, rowOffset: eligRow++);
+                        orInputs.Add(($"IN{i + 1}", stIn, null));
+                    }
+                    var orId = b.AddOperatorBlock("OR", col: 1, rowOffset: orStartRow, inputs: orInputs);
+                    andInputs.Add(($"IN{andInputs.Count + 1}", orId, "OUT"));
+                }
             }
 
             var fireAnd = b.AddOperatorBlock("AND", col: 2, rowOffset: 0, inputs: andInputs);

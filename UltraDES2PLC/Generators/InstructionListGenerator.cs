@@ -172,6 +172,11 @@ internal static class InstructionListGenerator
         var labelCounter = 0;
         foreach (var u in model.UncontrollableEvents)
         {
+            // Synchronous composition: every plant having u in its alphabet must be in an enabling state.
+            var eligibilities = model.PlantEligibilities[u];
+            if (eligibilities.Any(e => e.EnablingStates.Count == 0))
+                continue;
+
             var src = (model.Options.UseLayeredArchitecture && model.Options.EnableEventQueue)
                 ? u.LatchedVar!
                 : u.EdgeVar!;
@@ -180,6 +185,7 @@ internal static class InstructionListGenerator
             sb.AppendLine($"    LD      {src}");
             if (model.Options.EnableAntiAvalanche)
                 sb.AppendLine($"    ANDN    {model.TransitionFiredVar}");
+            AppendPlantEligibilityIl(sb, eligibilities);
             sb.AppendLine($"    JMPCN   {skipLabel}");
             sb.AppendLine("    LD      TRUE");
             sb.AppendLine($"    ST      {u.EventVar}");
@@ -257,6 +263,25 @@ internal static class InstructionListGenerator
         sb.AppendLine("END_PROGRAM");
 
         return sb.ToString();
+    }
+
+    /// <summary>ANDs the plant-eligibility guard (AND across plants, OR within each plant) onto the IL accumulator.</summary>
+    private static void AppendPlantEligibilityIl(StringBuilder sb, IReadOnlyList<PlantEventEligibility> eligibilities)
+    {
+        foreach (var elig in eligibilities)
+        {
+            if (elig.EnablingStates.Count == 1)
+            {
+                sb.AppendLine($"    AND     {elig.EnablingStates[0].BoolVar}");
+            }
+            else
+            {
+                sb.AppendLine($"    AND(    {elig.EnablingStates[0].BoolVar}");
+                for (var i = 1; i < elig.EnablingStates.Count; i++)
+                    sb.AppendLine($"    OR      {elig.EnablingStates[i].BoolVar}");
+                sb.AppendLine("    )");
+            }
+        }
     }
 
     private static void AppendAutomatonTransitions(

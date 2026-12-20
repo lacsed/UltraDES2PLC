@@ -78,6 +78,12 @@ internal static class LadderDiagramGenerator
                 vars.Add(PlcVarDecl.Bool(ev.DisableVar));
         }
 
+        if (!model.Options.UseLayeredArchitecture)
+        {
+            foreach (var ev in model.Events.Where(e => model.PlantEligibilities[e].Count >= 2))
+                vars.Add(PlcVarDecl.Bool(SharedLatch(ev)));
+        }
+
         return vars;
     }
 
@@ -174,6 +180,11 @@ internal static class LadderDiagramGenerator
         var firstUnc = true;
         foreach (var u in model.UncontrollableEvents)
         {
+            // Synchronous composition: every plant having u in its alphabet must be in an enabling state.
+            var eligibilities = model.PlantEligibilities[u];
+            if (eligibilities.Any(e => e.EnablingStates.Count == 0))
+                continue;
+
             b.BeginNetwork(
                 $"Layer 4a: Dispatch uncontrollable event {u.RawName}",
                 label: (!model.Options.EnableAntiAvalanche && firstUnc) ? "EventArbitration" : null);
@@ -184,11 +195,13 @@ internal static class LadderDiagramGenerator
             if (model.Options.EnableAntiAvalanche)
                 prev = b.AddContact(model.TransitionFiredVar, [prev], negated: true);
 
-            b.AddCoil(u.EventVar, "none", [prev]);
+            var prevIds = AppendPlantEligibilityContacts(b, eligibilities, [prev]);
+
+            b.AddCoil(u.EventVar, "none", prevIds);
             if (model.Options.EnableEventQueue)
-                b.AddCoil(u.LatchedVar!, "reset", [prev]);
+                b.AddCoil(u.LatchedVar!, "reset", prevIds);
             if (model.Options.EnableAntiAvalanche)
-                b.AddCoil(model.TransitionFiredVar, "set", [prev]);
+                b.AddCoil(model.TransitionFiredVar, "set", prevIds);
         }
 
         // Layer 4b: Deterministic Controllable Event Priority Chain.
@@ -390,12 +403,21 @@ internal static class LadderDiagramGenerator
             b.AddCoil(c.DisableVar!, "none", ids);
         }
 
+        var sharedEvents = model.Events
+            .Where(e => model.PlantEligibilities[e].Count >= 2)
+            .ToHashSet();
+
         // Plants.
         var firstPlant = true;
         foreach (var plant in model.Plants)
         {
             foreach (var tr in plant.StateChangeTransitions)
             {
+                // Shared events require every OTHER participating plant to be in an enabling state.
+                var others = model.PlantEligibilities[tr.Trigger].Where(e => !ReferenceEquals(e.Plant, plant)).ToArray();
+                if (others.Any(e => e.EnablingStates.Count == 0))
+                    continue;
+
                 b.BeginNetwork($"Plant {plant.RawName}: {tr.Origin.RawName} -({tr.Trigger.RawName})-> {tr.Destination.RawName}",
                     label: firstPlant ? "Plants" : null);
                 firstPlant = false;
@@ -405,13 +427,80 @@ internal static class LadderDiagramGenerator
                     ? b.AddContact(tr.Trigger.DisableVar!, [stateId], negated: true)
                     : b.AddContact(tr.Trigger.EdgeVar!, [stateId]);
 
+                var trigIds = AppendPlantEligibilityContacts(b, others, [trigId]);
+
+                if (sharedEvents.Contains(tr.Trigger))
+                {
+                    // Decide on the pre-transition snapshot: latch the shared event instead of moving this
+                    // plant immediately, so that the other participating plants still see the old states.
+                    b.AddCoil(SharedLatch(tr.Trigger), "set", trigIds);
+                    continue;
+                }
+
                 if (tr.Trigger.IsControllable)
-                    b.AddCoil(tr.Trigger.SignalVar, "none", [trigId]);
-                b.AddCoil(tr.Trigger.EventVar, "none", [trigId]);
-                b.AddCoil(tr.Destination.BoolVar, "set", [trigId]);
-                b.AddCoil(tr.Origin.BoolVar, "reset", [trigId]);
+                    b.AddCoil(tr.Trigger.SignalVar, "none", trigIds);
+                b.AddCoil(tr.Trigger.EventVar, "none", trigIds);
+                b.AddCoil(tr.Destination.BoolVar, "set", trigIds);
+                b.AddCoil(tr.Origin.BoolVar, "reset", trigIds);
             }
         }
+
+        if (sharedEvents.Count == 0)
+            return;
+
+        // Apply latched shared events: drive the event coils and move every participating plant.
+        foreach (var ev in model.Events.Where(sharedEvents.Contains))
+        {
+            b.BeginNetwork($"Shared event {ev.RawName}: apply latched occurrence");
+            var latch = b.AddContact(SharedLatch(ev), [0UL]);
+            if (ev.IsControllable)
+                b.AddCoil(ev.SignalVar, "none", [latch]);
+            b.AddCoil(ev.EventVar, "none", [latch]);
+
+            foreach (var plant in model.Plants.Where(p => p.AlphabetSet.Contains(ev)))
+            {
+                foreach (var tr in plant.StateChangeTransitions.Where(t => ReferenceEquals(t.Trigger, ev)))
+                {
+                    b.BeginNetwork($"Shared event {ev.RawName}: plant {plant.RawName} {tr.Origin.RawName} -> {tr.Destination.RawName}");
+                    var l = b.AddContact(SharedLatch(ev), [0UL]);
+                    var o = b.AddContact(tr.Origin.BoolVar, [l]);
+                    b.AddCoil(tr.Destination.BoolVar, "set", [o]);
+                    b.AddCoil(tr.Origin.BoolVar, "reset", [o]);
+                }
+            }
+
+            b.BeginNetwork($"Shared event {ev.RawName}: clear latch");
+            var c = b.AddContact(SharedLatch(ev), [0UL]);
+            b.AddCoil(SharedLatch(ev), "reset", [c]);
+        }
+    }
+
+    private static string SharedLatch(DesEventModel ev) => $"sh_{ev.EventVar}";
+
+    /// <summary>
+    /// Appends, in series, the plant-eligibility guard (AND across plants, OR across each plant's enabling
+    /// states) to a ladder rung, returning the ids feeding the coils.
+    /// </summary>
+    private static ulong[] AppendPlantEligibilityContacts(
+        LdBuilder b,
+        IReadOnlyList<PlantEventEligibility> eligibilities,
+        ulong[] prevIds)
+    {
+        foreach (var elig in eligibilities)
+        {
+            if (elig.EnablingStates.Count == 1)
+            {
+                prevIds = [b.AddContact(elig.EnablingStates[0].BoolVar, prevIds)];
+            }
+            else
+            {
+                var orIds = new ulong[elig.EnablingStates.Count];
+                for (var i = 0; i < elig.EnablingStates.Count; i++)
+                    orIds[i] = b.AddContact(elig.EnablingStates[i].BoolVar, prevIds, rowOffset: i);
+                prevIds = orIds;
+            }
+        }
+        return prevIds;
     }
 
     private sealed class LdBuilder
