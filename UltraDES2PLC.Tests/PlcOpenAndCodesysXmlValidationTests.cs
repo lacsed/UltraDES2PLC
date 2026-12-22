@@ -344,7 +344,7 @@ public class PlcOpenAndCodesysXmlValidationTests
                 Assert.True(hi >= lo);
                 var baseType = innerType.Element(Tc6 + "baseType")?.Elements().Single();
                 Assert.NotNull(baseType);
-                Assert.Equal("INT", baseType!.Name.LocalName);
+                Assert.Contains(baseType!.Name.LocalName, new[] { "INT", "BOOL" });
             }
             else if (localName == "derived")
             {

@@ -115,6 +115,9 @@ internal static class StructuredTextGenerator
                 vars.Add(PlcVarDecl.Bool(state.BoolVar, initialTrue: state.IsInitial));
         }
 
+        if (model.DirectBdd is { } bdd)
+            DirectBddCodeEmitter.AddTableVariables(bdd, vars);
+
         return vars;
     }
 
@@ -125,6 +128,7 @@ internal static class StructuredTextGenerator
         PlcVarTypeKind.Int when v.InitialValue is not null => $"{v.Name} : INT := {v.InitialValue};",
         PlcVarTypeKind.Int => $"{v.Name} : INT;",
         PlcVarTypeKind.IntArray => $"{v.Name} : ARRAY[0..{v.ArrayUpperBound}] OF INT;",
+        PlcVarTypeKind.BoolArray => $"{v.Name} : ARRAY[0..{v.ArrayUpperBound}] OF BOOL;",
         PlcVarTypeKind.Derived => $"{v.Name} : {v.DerivedTypeName};",
         _ => $"{v.Name} : BOOL;"
     };
@@ -323,9 +327,12 @@ internal static class StructuredTextGenerator
             }
             sb.AppendLine();
 
-            if (comments)
-                sb.AppendLine("    (* Refresh modular disablement for post-transition supervisor state *)");
-            AppendDisablementAssignments(sb, model, "    ");
+            if (model.DirectBdd is null)
+            {
+                if (comments)
+                    sb.AppendLine("    (* Refresh modular disablement for post-transition supervisor state *)");
+                AppendDisablementAssignments(sb, model, "    ");
+            }
             sb.AppendLine();
         }
 
@@ -338,6 +345,16 @@ internal static class StructuredTextGenerator
             {
                 AppendAutomatonCase(sb, plant, "    ", comments);
             }
+            sb.AppendLine();
+        }
+
+        // Direct BDD: the disablement predicates depend on the component states after this scan's transition,
+        // so refresh them once every tracked automaton (specifications in 5a and plants in 5b) has moved.
+        if (model.DirectBdd is not null)
+        {
+            if (comments)
+                sb.AppendLine("    (* Refresh direct BDD disablement for the post-transition component states *)");
+            AppendDisablementAssignments(sb, model, "    ");
             sb.AppendLine();
         }
 
@@ -468,6 +485,12 @@ internal static class StructuredTextGenerator
 
     private static void AppendDisablementAssignments(StringBuilder sb, DesControlModel model, string indent)
     {
+        if (model.DirectBdd is not null)
+        {
+            sb.Append(DirectBddCodeEmitter.BuildStEvaluation(model, indent, model.Options.IncludeComments));
+            return;
+        }
+
         foreach (var c in model.ControllableEvents)
         {
             var disabling = model.DisablementStates[c];

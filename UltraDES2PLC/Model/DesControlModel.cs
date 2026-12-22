@@ -15,13 +15,15 @@ internal sealed class DesControlModel
         Event[] events,
         PlcGenerationOptions options,
         string pouName,
-        string projectName)
+        string projectName,
+        DirectBddInput? directBdd = null)
     {
         ArgumentNullException.ThrowIfNull(supervisors);
         ArgumentNullException.ThrowIfNull(plants);
         ArgumentNullException.ThrowIfNull(events);
         ArgumentNullException.ThrowIfNull(options);
 
+        PlantsSource = plants;
         Options = options;
         PouName = IdentifierSanitizer.SanitizeIecBase(pouName, "DES_PRG");
         ProjectName = string.IsNullOrWhiteSpace(projectName) ? "ultrades.project" : projectName;
@@ -93,6 +95,8 @@ internal sealed class DesControlModel
         Events = eventModels;
         UncontrollableEvents = eventModels.Where(e => !e.IsControllable).ToArray();
         ControllableEvents = eventModels.Where(e => e.IsControllable).ToArray();
+
+        DirectBddInput = directBdd;
 
         // 2. Build Supervisor models.
         var supModels = new List<DesAutomatonModel>(supervisors.Length);
@@ -189,7 +193,25 @@ internal sealed class DesControlModel
             eligibilityMap[ev] = reqs;
         }
         PlantEligibilities = eligibilityMap;
+
+        // 6. Direct BDD encoding of symbolic supervisors (optional).
+        if (directBdd is not null)
+        {
+            DirectBdd = DirectBddCompiler.Compile(
+                directBdd.Supervisors,
+                PlantsSource,
+                directBdd.ExtraComponents,
+                plantModels,
+                supModels,
+                ControllableEvents,
+                _ => null);
+        }
     }
+
+    private DeterministicFiniteAutomaton[] PlantsSource = [];
+
+    internal DirectBddInput? DirectBddInput { get; }
+    internal DirectBddModel? DirectBdd { get; private set; }
 
     public PlcGenerationOptions Options { get; }
     public string PouName { get; }
@@ -550,4 +572,17 @@ internal sealed class PlantEventEligibility
 
     public DesAutomatonModel Plant { get; }
     public IReadOnlyList<DesStateModel> EnablingStates { get; }
+}
+
+/// <summary>Symbolic supervisors to compile directly into BDD node tables, plus the non-plant component automata tracked by the PLC.</summary>
+internal sealed class DirectBddInput
+{
+    public DirectBddInput(IReadOnlyList<UltraDES.Symbolic.SymbolicSupervisor> supervisors, IReadOnlyList<DeterministicFiniteAutomaton> extraComponents)
+    {
+        Supervisors = supervisors;
+        ExtraComponents = extraComponents;
+    }
+
+    public IReadOnlyList<UltraDES.Symbolic.SymbolicSupervisor> Supervisors { get; }
+    public IReadOnlyList<DeterministicFiniteAutomaton> ExtraComponents { get; }
 }

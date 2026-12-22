@@ -12,6 +12,7 @@ internal sealed class StructuredTextSimulator
     private readonly Dictionary<string, bool> _bools = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, int> _ints = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, int[]> _intArrays = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, bool[]> _boolArrays = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, EdgeDetectorState> _edgeDetectors = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<Stmt> _statements;
 
@@ -19,12 +20,14 @@ internal sealed class StructuredTextSimulator
         Dictionary<string, bool> bools,
         Dictionary<string, int> ints,
         Dictionary<string, int[]> intArrays,
+        Dictionary<string, bool[]> boolArrays,
         Dictionary<string, EdgeDetectorState> edgeDetectors,
         List<Stmt> statements)
     {
         _bools = bools;
         _ints = ints;
         _intArrays = intArrays;
+        _boolArrays = boolArrays;
         _edgeDetectors = edgeDetectors;
         _statements = statements;
     }
@@ -67,7 +70,10 @@ internal sealed class StructuredTextSimulator
                 if (assign.Index is not null)
                 {
                     var idx = AsInt(Eval(assign.Index));
-                    _intArrays[assign.Target][idx] = AsInt(val);
+                    if (_boolArrays.TryGetValue(assign.Target, out var barr))
+                        barr[idx] = AsBool(val);
+                    else
+                        _intArrays[assign.Target][idx] = AsInt(val);
                 }
                 else if (_bools.ContainsKey(assign.Target))
                 {
@@ -80,6 +86,16 @@ internal sealed class StructuredTextSimulator
                 else
                 {
                     throw new InvalidOperationException($"Unknown assignment target '{assign.Target}'.");
+                }
+                break;
+
+            case WhileStmt whileStmt:
+                var guard = 0;
+                while (AsBool(Eval(whileStmt.Condition)))
+                {
+                    if (++guard > 1_000_000)
+                        throw new InvalidOperationException("WHILE loop did not terminate.");
+                    foreach (var s in whileStmt.Body) ExecuteStmt(s);
                 }
                 break;
 
@@ -132,7 +148,9 @@ internal sealed class StructuredTextSimulator
         MemberRef m => m.Member.Equals("Q", StringComparison.OrdinalIgnoreCase) && _edgeDetectors.TryGetValue(m.Instance, out var det)
                   ? det.Q
                   : throw new InvalidOperationException($"Unknown member '{m.Instance}.{m.Member}'."),
-        ArrayAccess a => _intArrays[a.ArrayName][AsInt(Eval(a.Index))],
+        ArrayAccess a => _boolArrays.TryGetValue(a.ArrayName, out var ba)
+                  ? ba[AsInt(Eval(a.Index))]
+                  : _intArrays[a.ArrayName][AsInt(Eval(a.Index))],
         NotExpr n => !AsBool(Eval(n.Operand)),
         BinaryExpr bin => EvalBinary(bin),
         _ => throw new NotSupportedException($"Unsupported expression: {expr.GetType().Name}")
@@ -248,6 +266,7 @@ internal sealed class StructuredTextSimulator
     private abstract record Stmt;
     private sealed record AssignStmt(string Target, Expr? Index, Expr Value) : Stmt;
     private sealed record FbCallStmt(string Instance, Expr ClkExpr) : Stmt;
+    private sealed record WhileStmt(Expr Condition, List<Stmt> Body) : Stmt;
     private sealed record IfStmt(List<(Expr Cond, List<Stmt> Body)> Branches, List<Stmt>? ElseBody) : Stmt;
     private sealed record CaseStmt(Expr Selector, List<(int Label, List<Stmt> Body)> Arms) : Stmt;
 
@@ -305,6 +324,7 @@ internal sealed class StructuredTextSimulator
             var bools = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
             var ints = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
             var intArrays = new Dictionary<string, int[]>(StringComparer.OrdinalIgnoreCase);
+            var boolArrays = new Dictionary<string, bool[]>(StringComparer.OrdinalIgnoreCase);
             var edgeDetectors = new Dictionary<string, EdgeDetectorState>(StringComparer.OrdinalIgnoreCase);
 
             ExpectKeyword("VAR");
@@ -334,9 +354,14 @@ internal sealed class StructuredTextSimulator
                     var hi = int.Parse(Next().Text, CultureInfo.InvariantCulture);
                     ExpectSym("]");
                     ExpectKeyword("OF");
-                    ExpectKeyword("INT");
                     if (lo != 0) throw new NotSupportedException("Only 0-based arrays supported.");
-                    intArrays[name] = new int[hi + 1];
+                    if (MatchKeyword("BOOL"))
+                        boolArrays[name] = new bool[hi + 1];
+                    else
+                    {
+                        ExpectKeyword("INT");
+                        intArrays[name] = new int[hi + 1];
+                    }
                 }
                 else if (MatchKeyword("R_TRIG"))
                 {
@@ -356,7 +381,7 @@ internal sealed class StructuredTextSimulator
             var statements = ParseStmtList(["END_PROGRAM"]);
             ExpectKeyword("END_PROGRAM");
 
-            return new StructuredTextSimulator(bools, ints, intArrays, edgeDetectors, statements);
+            return new StructuredTextSimulator(bools, ints, intArrays, boolArrays, edgeDetectors, statements);
         }
 
         private List<Stmt> ParseStmtList(string[] stopKeywords)
@@ -404,6 +429,16 @@ internal sealed class StructuredTextSimulator
                 ExpectKeyword("END_IF");
                 ExpectSym(";");
                 return new IfStmt(branches, elseBody);
+            }
+
+            if (MatchKeyword("WHILE"))
+            {
+                var cond = ParseExpr();
+                ExpectKeyword("DO");
+                var body = ParseStmtList(["END_WHILE"]);
+                ExpectKeyword("END_WHILE");
+                ExpectSym(";");
+                return new WhileStmt(cond, body);
             }
 
             if (MatchKeyword("CASE"))
@@ -546,3 +581,4 @@ internal sealed class StructuredTextSimulator
         }
     }
 }
+

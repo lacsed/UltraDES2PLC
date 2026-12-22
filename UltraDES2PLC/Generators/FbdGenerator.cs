@@ -80,6 +80,67 @@ internal static class FbdGenerator
                 vars.Add(PlcVarDecl.Derived(state.SrInstance, state.IsInitial ? "SR" : "RS"));
             }
         }
+
+        if (model.DirectBdd is { } bdd)
+            DirectBddCodeEmitter.AddDagVariables(bdd, vars);
+    }
+
+    private static void EmitDirectBddDag(DesControlModel model, FbdBuilder b)
+    {
+        b.AddSectionComment("Layer 3: Direct BDD disablement (bottom-up Boolean DAG of BDD nodes)");
+        foreach (var a in DirectBddCodeEmitter.BuildDag(model))
+        {
+            b.StartRow();
+            switch (a.Kind)
+            {
+                case DagKind.Bit:
+                {
+                    if (a.OrTerms.Length == 0)
+                    {
+                        var f = b.AddInVariable("FALSE", col: 0);
+                        b.AddOutVariable(a.Target, f, null, col: 4);
+                    }
+                    else if (a.OrTerms.Length == 1)
+                    {
+                        var x = b.AddInVariable(a.OrTerms[0], col: 0);
+                        b.AddOutVariable(a.Target, x, null, col: 4);
+                    }
+                    else
+                    {
+                        var inputs = new List<(string Param, ulong RefId, string? RefParam)>();
+                        for (var i = 0; i < a.OrTerms.Length; i++)
+                            inputs.Add(($"IN{i + 1}", b.AddInVariable(a.OrTerms[i], col: 0, rowOffset: i), null));
+                        var orId = b.AddOperatorBlock("OR", col: 1, rowOffset: 0, inputs: inputs);
+                        b.AddOutVariable(a.Target, orId, "OUT", col: 4);
+                    }
+                    break;
+                }
+                case DagKind.Node:
+                {
+                    // (bit AND high) OR (NOT bit AND low)
+                    var bitIn = b.AddInVariable(a.Bit!, col: 0, rowOffset: 0);
+                    var highIn = b.AddInVariable(a.High ?? (a.HighConst ? "TRUE" : "FALSE"), col: 0, rowOffset: 1);
+                    var bitIn2 = b.AddInVariable(a.Bit!, col: 0, rowOffset: 2);
+                    var lowIn = b.AddInVariable(a.Low ?? (a.LowConst ? "TRUE" : "FALSE"), col: 0, rowOffset: 3);
+                    var andHigh = b.AddOperatorBlock("AND", col: 1, rowOffset: 0,
+                        inputs: [("IN1", bitIn, null), ("IN2", highIn, null)]);
+                    var notBit = b.AddOperatorBlock("NOT", col: 1, rowOffset: 2, inputs: [("IN", bitIn2, null)]);
+                    var andLow = b.AddOperatorBlock("AND", col: 2, rowOffset: 2,
+                        inputs: [("IN1", notBit, "OUT"), ("IN2", lowIn, null)]);
+                    var orId = b.AddOperatorBlock("OR", col: 3, rowOffset: 1,
+                        inputs: [("IN1", andHigh, "OUT"), ("IN2", andLow, "OUT")]);
+                    b.AddOutVariable(a.Target, orId, "OUT", col: 4);
+                    break;
+                }
+                case DagKind.Root:
+                {
+                    var src = a.Bit ?? (a.LowConst ? "TRUE" : "FALSE");
+                    var x = b.AddInVariable(src, col: 0);
+                    b.AddOutVariable(a.Target, x, null, col: 4);
+                    break;
+                }
+            }
+        }
     }
 
     private static void BuildFbdNetworks(DesControlModel model, FbdBuilder b)
@@ -136,7 +197,11 @@ internal static class FbdGenerator
         }
 
         // Layer 3: Modular Supervisor Disablement (OR blocks over disabling supervisor states).
-        if (model.ControllableEvents.Count > 0)
+        if (model.DirectBdd is not null)
+        {
+            EmitDirectBddDag(model, b);
+        }
+        else if (model.ControllableEvents.Count > 0)
         {
             b.AddSectionComment("Layer 3: Modular Supervisor Disablement (d_<ev>)");
             foreach (var c in model.ControllableEvents)

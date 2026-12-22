@@ -400,6 +400,11 @@ internal static class SfcGenerator
         }
 
         // Modular disablement.
+        if (model.DirectBdd is not null)
+        {
+            sb.Append(DirectBddCodeEmitter.BuildStEvaluation(model, string.Empty, model.Options.IncludeComments));
+        }
+        else
         foreach (var c in model.ControllableEvents)
         {
             var disabling = model.DisablementStates[c];

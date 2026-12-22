@@ -348,6 +348,29 @@ internal static class Iec61499Generator
             }
         }
 
+        XElement? internalVars = null;
+        if (model.DirectBdd is { } directBdd)
+        {
+            foreach (var comp in model.Plants.Concat(model.Supervisors))
+            {
+                var vName = StateInputName(comp);
+                scanEvent.Add(new XElement("With", new XAttribute("Var", vName)));
+                inputVars.Add(new XElement("VarDeclaration",
+                    new XAttribute("Name", vName),
+                    new XAttribute("Type", "INT"),
+                    new XAttribute("InitialValue", "0"),
+                    new XAttribute("Comment", $"Current state index of component automaton {comp.RawName}")));
+            }
+
+            internalVars = new XElement("InternalVars");
+            foreach (var bit in directBdd.Bits)
+                internalVars.Add(new XElement("VarDeclaration", new XAttribute("Name", bit.VarName), new XAttribute("Type", "BOOL")));
+            for (var n = 2; n < directBdd.TableSize; n++)
+                internalVars.Add(new XElement("VarDeclaration", new XAttribute("Name", DirectBddCodeEmitter.NodeVarName(n)), new XAttribute("Type", "BOOL")));
+            foreach (var c in model.ControllableEvents)
+                internalVars.Add(new XElement("VarDeclaration", new XAttribute("Name", c.DisableVar!), new XAttribute("Type", "BOOL"), new XAttribute("InitialValue", "FALSE")));
+        }
+
         eventInputs.Add(scanEvent);
 
         foreach (var u in model.UncontrollableEvents)
@@ -489,6 +512,11 @@ internal static class Iec61499Generator
             stateIdx++;
 
             var condParts = new List<string>();
+            if (model.DirectBdd is not null)
+            {
+                condParts.Add($"NOT {c.DisableVar}");
+            }
+            else
             foreach (var sup in model.Supervisors.Where(s => s.AlphabetSet.Contains(c)))
                 condParts.Add($"NOT d_{sup.CodeName}_{c.EventVar}");
             foreach (var plant in model.Plants.Where(p => p.AlphabetSet.Contains(c)))
@@ -507,7 +535,7 @@ internal static class Iec61499Generator
                     new XAttribute("Output", $"OUT_{c.EventVar}"))));
 
             ecc.Add(new XElement("ECTransition",
-                new XAttribute("Source", "IDLE"),
+                new XAttribute("Source", model.DirectBdd is not null ? "EVAL_BDD" : "IDLE"),
                 new XAttribute("Destination", stName),
                 new XAttribute("Condition", guardExpr),
                 new XAttribute("x", x.ToString(CultureInfo.InvariantCulture)),
@@ -521,6 +549,28 @@ internal static class Iec61499Generator
                 new XAttribute("y", "500")));
 
             algorithms.Add(BuildAlgorithm(algName, BuildArbiterFireAlg(model, c)));
+        }
+
+        if (model.DirectBdd is not null)
+        {
+            ecc.Add(new XElement("ECState",
+                new XAttribute("Name", "EVAL_BDD"),
+                new XAttribute("x", "700"),
+                new XAttribute("y", "150"),
+                new XElement("ECAction", new XAttribute("Algorithm", "ALG_BDD"))));
+            ecc.Add(new XElement("ECTransition",
+                new XAttribute("Source", "IDLE"),
+                new XAttribute("Destination", "EVAL_BDD"),
+                new XAttribute("Condition", "SCAN"),
+                new XAttribute("x", "580"),
+                new XAttribute("y", "150")));
+            ecc.Add(new XElement("ECTransition",
+                new XAttribute("Source", "EVAL_BDD"),
+                new XAttribute("Destination", "IDLE"),
+                new XAttribute("Condition", "1"),
+                new XAttribute("x", "760"),
+                new XAttribute("y", "230")));
+            algorithms.Add(BuildAlgorithm("ALG_BDD", BuildArbiterBddAlg(model)));
         }
 
         var basicFb = new XElement("BasicFB", ecc);
@@ -540,10 +590,49 @@ internal static class Iec61499Generator
                 eventInputs,
                 eventOutputs,
                 inputVars,
-                outputVars),
+                outputVars,
+                internalVars),
             basicFb);
 
         return new XDocument(new XDeclaration("1.0", "utf-8", null), fbType);
+    }
+
+    private static string StateInputName(DesAutomatonModel comp) => $"st_{comp.CodeName}";
+
+    /// <summary>
+    /// Direct BDD evaluation in the IEC 61499 arbiter: bottom-up Boolean DAG over the component state inputs
+    /// (no arrays or loops, plain IEC 61131-3 ST assignments).
+    /// </summary>
+    private static string BuildArbiterBddAlg(DesControlModel model)
+    {
+        var bdd = model.DirectBdd!;
+        var sb = new StringBuilder();
+        foreach (var a in DirectBddCodeEmitter.BuildDag(model))
+        {
+            switch (a.Kind)
+            {
+                case DagKind.Bit:
+                {
+                    var bit = bdd.Bits.First(x => x.VarName == a.Target);
+                    var expr = bit.StatesWithBitSet.Count == 0
+                        ? "FALSE"
+                        : string.Join(" OR ", bit.StatesWithBitSet.Select(st => $"{StateInputName(bit.Component)} = {st.Index}"));
+                    sb.AppendLine($"{a.Target} := {expr};");
+                    break;
+                }
+                case DagKind.Node:
+                {
+                    var high = a.High ?? (a.HighConst ? "TRUE" : "FALSE");
+                    var low = a.Low ?? (a.LowConst ? "TRUE" : "FALSE");
+                    sb.AppendLine($"{a.Target} := ({a.Bit} AND {high}) OR (NOT {a.Bit} AND {low});");
+                    break;
+                }
+                case DagKind.Root:
+                    sb.AppendLine($"{a.Target} := {a.Bit ?? (a.LowConst ? "TRUE" : "FALSE")};");
+                    break;
+            }
+        }
+        return sb.ToString().TrimEnd();
     }
 
     private static string BuildArbiterInitAlg(DesControlModel model)
@@ -629,6 +718,16 @@ internal static class Iec61499Generator
                 dataConns.Add(new XElement("Connection",
                     new XAttribute("Source", $"{plant.CodeName}.en_{ev.EventVar}"),
                     new XAttribute("Destination", $"Arbiter.en_{plant.CodeName}_{ev.EventVar}")));
+            }
+        }
+
+        if (model.DirectBdd is not null)
+        {
+            foreach (var comp in model.Plants.Concat(model.Supervisors))
+            {
+                dataConns.Add(new XElement("Connection",
+                    new XAttribute("Source", $"{comp.CodeName}.STATE"),
+                    new XAttribute("Destination", $"Arbiter.{StateInputName(comp)}")));
             }
         }
 

@@ -172,6 +172,22 @@ var plcFromModularSymbolic = new PLCprogram(symMods, plants, events, options);
 string st = plcFromSymbolic.ToStructuredText(); // all 7 export formats are available
 ```
 
+#### Direct BDD encoding (compact supervisors)
+
+Set `PlcGenerationOptions.SymbolicSupervisorEncoding = SymbolicSupervisorEncoding.DirectBdd` to compile the BDDs of the symbolic supervisors straight into the PLC, without calling `ToDeterministicFiniteAutomaton`. The PLC then keeps only the small component automata: the plants, plus any specification automaton that is not already a plant. It never stores the product supervisor state.
+
+```csharp
+var options = new PlcGenerationOptions { SymbolicSupervisorEncoding = SymbolicSupervisorEncoding.DirectBdd };
+var plc = new PLCprogram(symSup, plants, events, options); // maxStates is not used in this mode
+```
+
+- The disablement `d_<ev>` of each controllable event is the negation of the UltraDES controllable guard `G_e`. For modular symbolic supervisors the disablements are combined with OR. The nodes of all events share one reduced table.
+- **ST, ST XML, SFC**: constant tables `bdd_var`, `bdd_low`, `bdd_high` (node `0` = FALSE, `1` = TRUE), a bit array `bdd_bits`, and a bounded `WHILE bdd_node > 1` traversal for each event.
+- **LD, FBD, IL, CIF, IEC 61499 arbiter**: the same table compiled bottom-up into a Boolean DAG with no loops, `bdd_n := (b AND high) OR (NOT b AND low)`. In CIF the specification components become synchronizing automata and the controllable edges get the guard `when not d_<ev>`. In IEC 61499 the arbiter reads the `STATE` outputs of the components and evaluates the DAG in an `EVAL_BDD` state on `SCAN`.
+- Each bit is the OR of the component state flags whose binary code has that bit set.
+- UltraDES 3.1.2 does not expose the BDD root handles or the variable-to-component mapping publicly. The generator reads those internal members by reflection and walks the nodes through the public `BddManager` API. If a future UltraDES version removes them, generation fails with `NotSupportedException`.
+- Known difference: in the compact architecture (`UseLayeredArchitecture = false`), the explicit product supervisor applies only one transition when two events are true in the same scan. Direct BDD follows each component, so it does not reproduce that loss of synchronism. The layered architecture fires at most one event per scan, and there both encodings match scan by scan.
+
 ---
 
 ## Building, Testing, and Running the Example

@@ -15,7 +15,9 @@ public class PLCprogram
 {
     private static readonly Encoding Utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
 
-    private readonly DeterministicFiniteAutomaton[] _supervisors;
+    private DeterministicFiniteAutomaton[]? _supervisors;
+    private readonly SymbolicSupervisor[]? _symbolicSupervisors;
+    private readonly int _symbolicMaxStates = DefaultSymbolicMaxStates;
     private readonly DeterministicFiniteAutomaton[] _plants;
     private readonly Event[] _events;
     private PlcGenerationOptions _generationOptions;
@@ -89,13 +91,15 @@ public class PLCprogram
         PlcGenerationOptions? generationOptions,
         int maxStates = DefaultSymbolicMaxStates)
         : this(
-            MaterializeSymbolicSupervisors(
+            ValidateSymbolicSupervisors(
                 [supervisor ?? throw new ArgumentNullException(nameof(supervisor))],
                 nameof(supervisor),
                 maxStates),
             ToArrayOrThrow(plants, nameof(plants)),
             ToArrayOrThrow(events, nameof(events)),
-            generationOptions)
+            generationOptions,
+            maxStates,
+            symbolic: true)
     {
     }
 
@@ -134,11 +138,32 @@ public class PLCprogram
         PlcGenerationOptions? generationOptions,
         int maxStates = DefaultSymbolicMaxStates)
         : this(
-            MaterializeSymbolicSupervisors(supervisors, nameof(supervisors), maxStates),
+            ValidateSymbolicSupervisors(supervisors, nameof(supervisors), maxStates),
             ToArrayOrThrow(plants, nameof(plants)),
             ToArrayOrThrow(events, nameof(events)),
-            generationOptions)
+            generationOptions,
+            maxStates,
+            symbolic: true)
     {
+    }
+
+    private PLCprogram(
+        SymbolicSupervisor[] symbolicSupervisors,
+        DeterministicFiniteAutomaton[] plants,
+        Event[] events,
+        PlcGenerationOptions? generationOptions,
+        int maxStates,
+        bool symbolic)
+    {
+        _ = symbolic;
+        _symbolicSupervisors = symbolicSupervisors;
+        _symbolicMaxStates = maxStates;
+        _plants = plants;
+        _events = events;
+        _generationOptions = generationOptions ?? new PlcGenerationOptions();
+        // Preserve eager validation/materialization unless direct BDD encoding is requested.
+        if (_generationOptions.SymbolicSupervisorEncoding != SymbolicSupervisorEncoding.DirectBdd)
+            _supervisors = MaterializedSymbolicSupervisors();
     }
 
     private static T[] ToArrayOrThrow<T>(IEnumerable<T> source, string paramName)
@@ -147,7 +172,7 @@ public class PLCprogram
         return source as T[] ?? source.ToArray();
     }
 
-    private static DeterministicFiniteAutomaton[] MaterializeSymbolicSupervisors(
+    private static SymbolicSupervisor[] ValidateSymbolicSupervisors(
         IEnumerable<SymbolicSupervisor> supervisors,
         string paramName,
         int maxStates)
@@ -156,7 +181,6 @@ public class PLCprogram
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxStates);
 
         var symbolic = supervisors as SymbolicSupervisor[] ?? supervisors.ToArray();
-        var result = new DeterministicFiniteAutomaton[symbolic.Length];
         for (var k = 0; k < symbolic.Length; k++)
         {
             var sup = symbolic[k];
@@ -167,8 +191,16 @@ public class PLCprogram
                     $"The symbolic supervisor at index {k} is empty (no allowed initial state), so it cannot be converted to a PLC program.",
                     paramName);
 
-            result[k] = sup.ToDeterministicFiniteAutomaton(maxStates);
         }
+        return symbolic!;
+    }
+
+    private DeterministicFiniteAutomaton[] MaterializedSymbolicSupervisors()
+    {
+        var symbolic = _symbolicSupervisors!;
+        var result = new DeterministicFiniteAutomaton[symbolic.Length];
+        for (var k = 0; k < symbolic.Length; k++)
+            result[k] = symbolic[k].ToDeterministicFiniteAutomaton(_symbolicMaxStates);
         return result;
     }
 
@@ -181,8 +213,20 @@ public class PLCprogram
         set => _generationOptions = value ?? throw new ArgumentNullException(nameof(value));
     }
 
-    private DesControlModel BuildModel() =>
-        new(_supervisors, _plants, _events, _generationOptions, PouName, ProjectName);
+    private DesControlModel BuildModel()
+    {
+        if (_symbolicSupervisors is not null &&
+            _generationOptions.SymbolicSupervisorEncoding == SymbolicSupervisorEncoding.DirectBdd)
+        {
+            var extras = DirectBddCompiler.FindExtraComponents(_symbolicSupervisors, _plants);
+            return new DesControlModel(
+                extras.ToArray(), _plants, _events, _generationOptions, PouName, ProjectName,
+                new DirectBddInput(_symbolicSupervisors, extras));
+        }
+
+        _supervisors ??= _symbolicSupervisors is not null ? MaterializedSymbolicSupervisors() : [];
+        return new DesControlModel(_supervisors, _plants, _events, _generationOptions, PouName, ProjectName);
+    }
 
     // =========================================================================
     // (1) Ladder Diagram (LD) — Portable PLCopen TC6 2.01 & CODESYS V3.5 SP21
