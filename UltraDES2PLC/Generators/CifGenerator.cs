@@ -44,11 +44,22 @@ internal static class CifGenerator
         if (model.Events.Count > 0)
             sb.AppendLine();
 
+        var directGuards = new Dictionary<int, string>();
+        if (model.DirectBdd is not null)
+        {
+            foreach (var c in model.ControllableEvents)
+                directGuards[c.Id] = $"not {c.DisableVar}";
+        }
+        var pendingDag = new StringBuilder();
+        var cifAutoNames = new Dictionary<DesAutomatonModel, string>();
+        var cifLocNames = new Dictionary<DesAutomatonModel, Dictionary<int, string>>();
+
         // Plant automata.
         foreach (var plant in model.Plants)
         {
             var autoName = ReserveCifName(plant.RawName, $"Plant_{plant.Index:00}", usedGlobal);
-            AppendAutomaton(sb, "plant", autoName, plant, eventCifNames, comments);
+            cifAutoNames[plant] = autoName;
+            cifLocNames[plant] = AppendAutomaton(sb, "plant", autoName, plant, eventCifNames, comments, directGuards);
             sb.AppendLine();
         }
 
@@ -56,20 +67,59 @@ internal static class CifGenerator
         foreach (var sup in model.Supervisors)
         {
             var autoName = ReserveCifName(sup.RawName, $"Sup_{sup.Index:00}", usedGlobal);
-            AppendAutomaton(sb, "supervisor", autoName, sup, eventCifNames, comments);
+            cifAutoNames[sup] = autoName;
+            cifLocNames[sup] = AppendAutomaton(sb, "supervisor", autoName, sup, eventCifNames, comments, directGuards);
+            sb.AppendLine();
+        }
+
+        if (model.DirectBdd is { } bdd)
+        {
+            _ = pendingDag;
+            if (comments)
+                sb.AppendLine($"// Direct BDD disablement: {bdd.Nodes.Count} shared BDD node(s), {bdd.Bits.Count} component state bit(s)");
+            string Loc(DesStateModel st, DesAutomatonModel comp) => $"{cifAutoNames[comp]}.{cifLocNames[comp][st.Index]}";
+            foreach (var a in DirectBddCodeEmitter.BuildDag(model))
+            {
+                switch (a.Kind)
+                {
+                    case DagKind.Bit:
+                    {
+                        var bit = bdd.Bits.First(x => x.VarName == a.Target);
+                        var expr = bit.StatesWithBitSet.Count == 0
+                            ? "false"
+                            : string.Join(" or ", bit.StatesWithBitSet.Select(st => Loc(st, bit.Component)));
+                        sb.AppendLine($"alg bool {a.Target} = {expr};");
+                        break;
+                    }
+                    case DagKind.Node:
+                    {
+                        var high = a.High ?? (a.HighConst ? "true" : "false");
+                        var low = a.Low ?? (a.LowConst ? "true" : "false");
+                        sb.AppendLine($"alg bool {a.Target} = ({a.Bit} and {high}) or (not {a.Bit} and {low});");
+                        break;
+                    }
+                }
+            }
+            foreach (var c in model.ControllableEvents)
+            {
+                var root = bdd.RootOf(c);
+                var expr = root >= 2 ? DirectBddCodeEmitter.NodeVarName(root) : root == 1 ? "true" : "false";
+                sb.AppendLine($"alg bool {c.DisableVar} = {expr};");
+            }
             sb.AppendLine();
         }
 
         return sb.ToString();
     }
 
-    private static void AppendAutomaton(
+    private static Dictionary<int, string> AppendAutomaton(
         StringBuilder sb,
         string kind,
         string automatonName,
         DesAutomatonModel auto,
         Dictionary<int, string> eventCifNames,
-        bool comments)
+        bool comments,
+        Dictionary<int, string> directGuards)
     {
         if (comments)
             sb.AppendLine($"// {kind} {auto.RawName} ({auto.States.Count} states, {auto.AllTransitions.Count} transitions)");
@@ -115,15 +165,17 @@ internal static class CifGenerator
                 foreach (var tr in outgoing)
                 {
                     var evName = eventCifNames[tr.Trigger.Id];
+                    var guard = directGuards.TryGetValue(tr.Trigger.Id, out var g) ? $" when {g}" : string.Empty;
                     if (tr.IsSelfLoop)
-                        sb.AppendLine($"    edge {evName};");
+                        sb.AppendLine($"    edge {evName}{guard};");
                     else
-                        sb.AppendLine($"    edge {evName} goto {locNames[tr.Destination.Index]};");
+                        sb.AppendLine($"    edge {evName}{guard} goto {locNames[tr.Destination.Index]};");
                 }
             }
         }
 
         sb.AppendLine("end");
+        return locNames;
     }
 
     private static string ReserveCifName(string raw, string fallback, HashSet<string> used)

@@ -1,4 +1,5 @@
 using System.Text;
+using UltraDES.Symbolic;
 using UltraDES;
 using UltraDES2PLC.Generators;
 using UltraDES2PLC.Model;
@@ -14,7 +15,9 @@ public class PLCprogram
 {
     private static readonly Encoding Utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
 
-    private readonly DeterministicFiniteAutomaton[] _supervisors;
+    private DeterministicFiniteAutomaton[]? _supervisors;
+    private readonly SymbolicSupervisor[]? _symbolicSupervisors;
+    private readonly int _symbolicMaxStates = DefaultSymbolicMaxStates;
     private readonly DeterministicFiniteAutomaton[] _plants;
     private readonly Event[] _events;
     private PlcGenerationOptions _generationOptions;
@@ -43,6 +46,164 @@ public class PLCprogram
         _generationOptions = generationOptions ?? new PlcGenerationOptions();
     }
 
+    // =========================================================================
+    // Symbolic (BDD) supervisors from UltraDES 3.x
+    // =========================================================================
+
+    /// <summary>
+    /// Default upper bound on the number of reachable states materialized from a symbolic supervisor.
+    /// Matches the default of <see cref="SymbolicSupervisor.ToDeterministicFiniteAutomaton(int)"/>.
+    /// </summary>
+    public const int DefaultSymbolicMaxStates = 1_000_000;
+
+    /// <summary>
+    /// Creates a PLC program from a single symbolic (BDD) supervisor synthesized with UltraDES 3.x
+    /// (<see cref="DeterministicFiniteAutomaton.SymbolicMonolithicSupervisor"/>).
+    /// The supervisor is materialized with <see cref="SymbolicSupervisor.ToDeterministicFiniteAutomaton(int)"/>,
+    /// which names it <c>SymSup(...)</c>.
+    /// </summary>
+    /// <param name="supervisor">Symbolic supervisor. Must not be null or empty.</param>
+    /// <param name="plants">Plant automata.</param>
+    /// <param name="events">Events of the system.</param>
+    /// <param name="maxStates">Maximum number of reachable states materialized from the symbolic supervisor.</param>
+    public PLCprogram(
+        SymbolicSupervisor supervisor,
+        IEnumerable<DeterministicFiniteAutomaton> plants,
+        IEnumerable<Event> events,
+        int maxStates = DefaultSymbolicMaxStates)
+        : this(supervisor, plants, events, null, maxStates)
+    {
+    }
+
+    /// <summary>
+    /// Creates a PLC program from a single symbolic (BDD) supervisor synthesized with UltraDES 3.x,
+    /// using explicit generation options.
+    /// </summary>
+    /// <param name="supervisor">Symbolic supervisor. Must not be null or empty.</param>
+    /// <param name="plants">Plant automata.</param>
+    /// <param name="events">Events of the system.</param>
+    /// <param name="generationOptions">Generation options, or <c>null</c> for the defaults.</param>
+    /// <param name="maxStates">Maximum number of reachable states materialized from the symbolic supervisor.</param>
+    public PLCprogram(
+        SymbolicSupervisor supervisor,
+        IEnumerable<DeterministicFiniteAutomaton> plants,
+        IEnumerable<Event> events,
+        PlcGenerationOptions? generationOptions,
+        int maxStates = DefaultSymbolicMaxStates)
+        : this(
+            ValidateSymbolicSupervisors(
+                [supervisor ?? throw new ArgumentNullException(nameof(supervisor))],
+                nameof(supervisor),
+                maxStates),
+            ToArrayOrThrow(plants, nameof(plants)),
+            ToArrayOrThrow(events, nameof(events)),
+            generationOptions,
+            maxStates,
+            symbolic: true)
+    {
+    }
+
+    /// <summary>
+    /// Creates a PLC program from modular symbolic (BDD) supervisors synthesized with UltraDES 3.x
+    /// (<see cref="DeterministicFiniteAutomaton.CompositionalModularSymbolicSupervisor"/>).
+    /// Each supervisor is materialized with <see cref="SymbolicSupervisor.ToDeterministicFiniteAutomaton(int)"/>,
+    /// which names it <c>SymSup(...)</c>.
+    /// </summary>
+    /// <param name="supervisors">Symbolic supervisors. Must not be null or contain null elements.</param>
+    /// <param name="plants">Plant automata.</param>
+    /// <param name="events">Events of the system.</param>
+    /// <param name="maxStates">Maximum number of reachable states materialized from each symbolic supervisor.</param>
+    public PLCprogram(
+        IEnumerable<SymbolicSupervisor> supervisors,
+        IEnumerable<DeterministicFiniteAutomaton> plants,
+        IEnumerable<Event> events,
+        int maxStates = DefaultSymbolicMaxStates)
+        : this(supervisors, plants, events, null, maxStates)
+    {
+    }
+
+    /// <summary>
+    /// Creates a PLC program from modular symbolic (BDD) supervisors synthesized with UltraDES 3.x,
+    /// using explicit generation options.
+    /// </summary>
+    /// <param name="supervisors">Symbolic supervisors. Must not be null or contain null elements.</param>
+    /// <param name="plants">Plant automata.</param>
+    /// <param name="events">Events of the system.</param>
+    /// <param name="generationOptions">Generation options, or <c>null</c> for the defaults.</param>
+    /// <param name="maxStates">Maximum number of reachable states materialized from each symbolic supervisor.</param>
+    public PLCprogram(
+        IEnumerable<SymbolicSupervisor> supervisors,
+        IEnumerable<DeterministicFiniteAutomaton> plants,
+        IEnumerable<Event> events,
+        PlcGenerationOptions? generationOptions,
+        int maxStates = DefaultSymbolicMaxStates)
+        : this(
+            ValidateSymbolicSupervisors(supervisors, nameof(supervisors), maxStates),
+            ToArrayOrThrow(plants, nameof(plants)),
+            ToArrayOrThrow(events, nameof(events)),
+            generationOptions,
+            maxStates,
+            symbolic: true)
+    {
+    }
+
+    private PLCprogram(
+        SymbolicSupervisor[] symbolicSupervisors,
+        DeterministicFiniteAutomaton[] plants,
+        Event[] events,
+        PlcGenerationOptions? generationOptions,
+        int maxStates,
+        bool symbolic)
+    {
+        _ = symbolic;
+        _symbolicSupervisors = symbolicSupervisors;
+        _symbolicMaxStates = maxStates;
+        _plants = plants;
+        _events = events;
+        _generationOptions = generationOptions ?? new PlcGenerationOptions();
+        // Preserve eager validation/materialization unless direct BDD encoding is requested.
+        if (_generationOptions.SymbolicSupervisorEncoding != SymbolicSupervisorEncoding.DirectBdd)
+            _supervisors = MaterializedSymbolicSupervisors();
+    }
+
+    private static T[] ToArrayOrThrow<T>(IEnumerable<T> source, string paramName)
+    {
+        ArgumentNullException.ThrowIfNull(source, paramName);
+        return source as T[] ?? source.ToArray();
+    }
+
+    private static SymbolicSupervisor[] ValidateSymbolicSupervisors(
+        IEnumerable<SymbolicSupervisor> supervisors,
+        string paramName,
+        int maxStates)
+    {
+        ArgumentNullException.ThrowIfNull(supervisors, paramName);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxStates);
+
+        var symbolic = supervisors as SymbolicSupervisor[] ?? supervisors.ToArray();
+        for (var k = 0; k < symbolic.Length; k++)
+        {
+            var sup = symbolic[k];
+            if (sup is null)
+                throw new ArgumentException($"The symbolic supervisor at index {k} is null.", paramName);
+            if (sup.IsEmpty)
+                throw new ArgumentException(
+                    $"The symbolic supervisor at index {k} is empty (no allowed initial state), so it cannot be converted to a PLC program.",
+                    paramName);
+
+        }
+        return symbolic!;
+    }
+
+    private DeterministicFiniteAutomaton[] MaterializedSymbolicSupervisors()
+    {
+        var symbolic = _symbolicSupervisors!;
+        var result = new DeterministicFiniteAutomaton[symbolic.Length];
+        for (var k = 0; k < symbolic.Length; k++)
+            result[k] = symbolic[k].ToDeterministicFiniteAutomaton(_symbolicMaxStates);
+        return result;
+    }
+
     public string ProjectName { get; set; } = "ultrades.project";
     public string PouName { get; set; } = "DES_PRG";
 
@@ -52,8 +213,20 @@ public class PLCprogram
         set => _generationOptions = value ?? throw new ArgumentNullException(nameof(value));
     }
 
-    private DesControlModel BuildModel() =>
-        new(_supervisors, _plants, _events, _generationOptions, PouName, ProjectName);
+    private DesControlModel BuildModel()
+    {
+        if (_symbolicSupervisors is not null &&
+            _generationOptions.SymbolicSupervisorEncoding == SymbolicSupervisorEncoding.DirectBdd)
+        {
+            var extras = DirectBddCompiler.FindExtraComponents(_symbolicSupervisors, _plants);
+            return new DesControlModel(
+                extras.ToArray(), _plants, _events, _generationOptions, PouName, ProjectName,
+                new DirectBddInput(_symbolicSupervisors, extras));
+        }
+
+        _supervisors ??= _symbolicSupervisors is not null ? MaterializedSymbolicSupervisors() : [];
+        return new DesControlModel(_supervisors, _plants, _events, _generationOptions, PouName, ProjectName);
+    }
 
     // =========================================================================
     // (1) Ladder Diagram (LD) — Portable PLCopen TC6 2.01 & CODESYS V3.5 SP21

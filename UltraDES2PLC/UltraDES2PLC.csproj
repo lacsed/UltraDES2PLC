@@ -6,8 +6,40 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
 
+  <!-- NuGet package metadata. The version below is the local default;
+       the publish workflow overrides it from the pushed tag (-p:PackageVersion=...). -->
+  <PropertyGroup>
+    <PackageId>UltraDES2PLC</PackageId>
+    <Version>1.0.0</Version>
+    <Authors>Developers of LACSED</Authors>
+    <Company>LACSED | UFMG</Company>
+    <Copyright>Copyright (c) LACSED | UFMG</Copyright>
+    <Description>UltraDES2PLC converts UltraDES Supervisory Control Theory (SCT) models (modular or monolithic supervisors, plants, and controllable/uncontrollable events) into PLC and discrete-event control artifacts in 7 formats: IEC 61131-3 LD, ST, SFC, FBD and IL (PLCopen XML TC6 2.01 and CODESYS V3.5 profiles), IEC 61499 function blocks and systems, and Eclipse ESCET CIF.</Description>
+    <PackageTags>UltraDES;DES;DiscreteEventSystems;SupervisoryControl;PLC;IEC61131-3;IEC61499;PLCopen;CODESYS;CIF</PackageTags>
+    <PackageProjectUrl>https://github.com/lacsed/UltraDES2PLC</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/lacsed/UltraDES2PLC</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PackageRequireLicenseAcceptance>false</PackageRequireLicenseAcceptance>
+  </PropertyGroup>
+
+  <!-- Symbols and Source Link (Source Link is built into the .NET 8+ SDK for GitHub). -->
+  <PropertyGroup>
+    <IncludeSymbols>true</IncludeSymbols>
+    <SymbolPackageFormat>snupkg</SymbolPackageFormat>
+    <PublishRepositoryUrl>true</PublishRepositoryUrl>
+    <EmbedUntrackedSources>true</EmbedUntrackedSources>
+    <ContinuousIntegrationBuild Condition="'$(GITHUB_ACTIONS)' == 'true'">true</ContinuousIntegrationBuild>
+  </PropertyGroup>
+
   <ItemGroup>
-    <PackageReference Include="UltraDES" Version="2.2.3" />
+    <PackageReference Include="UltraDES" Version="3.1.2" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="..\LICENSE" Pack="true" PackagePath="\" />
+    <None Include="..\README.md" Pack="true" PackagePath="\" />
   </ItemGroup>
 
 </Project>

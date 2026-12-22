@@ -67,6 +67,14 @@ internal static class InstructionListGenerator
                 sb.AppendLine($"    {plant.CodeName}_moved : BOOL;");
         }
 
+        if (model.DirectBdd is { } bdd)
+        {
+            foreach (var bit in bdd.Bits)
+                sb.AppendLine($"    {bit.VarName} : BOOL;");
+            for (var n = 2; n < bdd.TableSize; n++)
+                sb.AppendLine($"    {DirectBddCodeEmitter.NodeVarName(n)} : BOOL;");
+        }
+
         sb.AppendLine("END_VAR");
         sb.AppendLine();
 
@@ -136,7 +144,40 @@ internal static class InstructionListGenerator
         }
 
         // Layer 3: Modular Supervisor Disablement
-        if (model.ControllableEvents.Count > 0)
+        if (model.DirectBdd is not null)
+        {
+            if (comments) sb.AppendLine("(* Layer 3: Direct BDD disablement (bottom-up Boolean DAG of BDD nodes) *)");
+            foreach (var a in DirectBddCodeEmitter.BuildDag(model))
+            {
+                switch (a.Kind)
+                {
+                    case DagKind.Bit:
+                        if (a.OrTerms.Length == 0)
+                            sb.AppendLine("    LD      FALSE");
+                        else
+                        {
+                            sb.AppendLine($"    LD      {a.OrTerms[0]}");
+                            for (var i = 1; i < a.OrTerms.Length; i++)
+                                sb.AppendLine($"    OR      {a.OrTerms[i]}");
+                        }
+                        break;
+                    case DagKind.Node:
+                        sb.AppendLine($"    LD      {a.Bit}");
+                        sb.AppendLine($"    AND     {a.High ?? (a.HighConst ? "TRUE" : "FALSE")}");
+                        sb.AppendLine("    OR(");
+                        sb.AppendLine($"    LDN     {a.Bit}");
+                        sb.AppendLine($"    AND     {a.Low ?? (a.LowConst ? "TRUE" : "FALSE")}");
+                        sb.AppendLine("    )");
+                        break;
+                    case DagKind.Root:
+                        sb.AppendLine($"    LD      {a.Bit ?? (a.LowConst ? "TRUE" : "FALSE")}");
+                        break;
+                }
+                sb.AppendLine($"    ST      {a.Target}");
+            }
+            sb.AppendLine();
+        }
+        else if (model.ControllableEvents.Count > 0)
         {
             if (comments) sb.AppendLine("(* Layer 3: Modular Supervisor Disablement *)");
             foreach (var c in model.ControllableEvents)

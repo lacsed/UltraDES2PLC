@@ -1,0 +1,133 @@
+name: Publish NuGet package
+
+# Builds, tests, packs and publishes UltraDES2PLC to nuget.org when a tag
+# matching v* is pushed (for example v1.0.0). The package version is the tag
+# without the leading "v". Can also be started manually from Actions with an
+# optional version (defaults to the tag, when run on a tag).
+#
+# Requires the repository secret NUGET_API_KEY (a nuget.org API key with push
+# permission for UltraDES2PLC). Versions already on nuget.org are skipped
+# (--skip-duplicate).
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Package version without the leading v (for example 1.0.0 or 1.1.0-beta.1). Leave empty to use the tag."
+        required: false
+        type: string
+
+permissions:
+  contents: write # create the GitHub Release and attach the packages
+
+concurrency:
+  group: publish-nuget-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  DOTNET_NOLOGO: "1"
+  DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+
+jobs:
+  publish:
+    name: Build, test, pack and publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Resolve and validate the package version
+        id: version
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${INPUT_VERSION:-}" ]]; then
+            version="${INPUT_VERSION#v}"
+          elif [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            version="${GITHUB_REF_NAME#v}"
+          else
+            echo "::error::No version given. Enter the 'version' input (for example 1.0.0) when running this workflow manually on a branch."
+            exit 1
+          fi
+
+          semver='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?$'
+          if [[ ! "$version" =~ $semver ]]; then
+            echo "::error::Invalid version '$version'. Expected SemVer such as 1.2.3 or 1.2.3-beta.1 (tag v1.2.3)."
+            exit 1
+          fi
+
+          tag="v$version"
+          if [[ "${GITHUB_REF_TYPE}" == "tag" && "${GITHUB_REF_NAME}" != "$tag" ]]; then
+            echo "::error::The version '$version' does not match the pushed tag '${GITHUB_REF_NAME}'."
+            exit 1
+          fi
+
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "Package version: $version (tag $tag)"
+
+      - name: Restore
+        run: dotnet restore UltraDES2PLC/UltraDES2PLC.sln
+
+      - name: Build (Release)
+        run: dotnet build UltraDES2PLC/UltraDES2PLC.sln -c Release --no-restore
+
+      - name: Test (Release)
+        run: dotnet test UltraDES2PLC/UltraDES2PLC.sln -c Release --no-build
+
+      - name: Pack
+        run: |
+          dotnet pack UltraDES2PLC/UltraDES2PLC.csproj -c Release --no-build -p:PackageVersion=${{ steps.version.outputs.version }} -o ./nupkg
+          ls -l ./nupkg
+
+      - name: Check that the NUGET_API_KEY secret is set
+        env:
+          NUGET_API_KEY: ${{ secrets.NUGET_API_KEY }}
+        run: |
+          if [[ -z "${NUGET_API_KEY}" ]]; then
+            echo "::error::The repository secret NUGET_API_KEY is not set. Create an API key on nuget.org (Account > API Keys, push permission, glob pattern UltraDES2PLC*) and add it under Settings > Secrets and variables > Actions > New repository secret, named NUGET_API_KEY. Then re-run this workflow."
+            exit 1
+          fi
+
+      - name: Push packages to nuget.org
+        env:
+          NUGET_API_KEY: ${{ secrets.NUGET_API_KEY }}
+        run: |
+          set -euo pipefail
+          cd nupkg
+          # Pushing the .nupkg also pushes the matching .snupkg in the same folder.
+          dotnet nuget push "UltraDES2PLC.*.nupkg" --api-key "$NUGET_API_KEY" --source https://api.nuget.org/v3/index.json --skip-duplicate
+          # Explicit symbol push; skipped if the .snupkg was already pushed above.
+          dotnet nuget push "UltraDES2PLC.*.snupkg" --api-key "$NUGET_API_KEY" --source https://api.nuget.org/v3/index.json --skip-duplicate
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if ! git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+            echo "Tag $TAG does not exist in the repository; skipping the GitHub Release."
+            exit 0
+          fi
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $TAG already exists; uploading the packages to it."
+            gh release upload "$TAG" nupkg/*.nupkg nupkg/*.snupkg --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            prerelease=""
+            if [[ "$TAG" == *-* ]]; then prerelease="--prerelease"; fi
+            gh release create "$TAG" nupkg/*.nupkg nupkg/*.snupkg --repo "$GITHUB_REPOSITORY" --title "$TAG" --generate-notes --verify-tag $prerelease
+          fi

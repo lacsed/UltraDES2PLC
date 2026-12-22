@@ -151,6 +151,43 @@ plc.ToCifFile("output/SDiM.cif");
 
 All export methods also have in-memory string/object counterparts (`ToPlcOpenXml()`, `ToCodesysXml()`, `ToStructuredText()`, `ToInstructionList()`, `ToIec61499()`, `ToCif()`, etc.).
 
+### Symbolic (BDD) Supervisors from UltraDES 3.x
+
+Symbolic supervisors (`UltraDES.Symbolic.SymbolicSupervisor`) can be passed directly to `PLCprogram`. They are materialized internally with `ToDeterministicFiniteAutomaton(maxStates)` (default limit: 1,000,000 reachable states) and keep their UltraDES name (`SymSup(...)`).
+
+```csharp
+using UltraDES;
+using UltraDES.Symbolic;
+using UltraDES2PLC;
+
+// Monolithic symbolic supervisor
+SymbolicSupervisor symSup = DeterministicFiniteAutomaton.SymbolicMonolithicSupervisor(plants, specs, null);
+var plcFromSymbolic = new PLCprogram(symSup, plants, events);
+
+// Modular symbolic supervisors (optional PlcGenerationOptions and maxStates)
+IReadOnlyList<SymbolicSupervisor> symMods =
+    DeterministicFiniteAutomaton.CompositionalModularSymbolicSupervisor(plants, specs, null);
+var plcFromModularSymbolic = new PLCprogram(symMods, plants, events, options);
+
+string st = plcFromSymbolic.ToStructuredText(); // all 7 export formats are available
+```
+
+#### Direct BDD encoding (compact supervisors)
+
+Set `PlcGenerationOptions.SymbolicSupervisorEncoding = SymbolicSupervisorEncoding.DirectBdd` to compile the BDDs of the symbolic supervisors straight into the PLC, without calling `ToDeterministicFiniteAutomaton`. The PLC then keeps only the small component automata: the plants, plus any specification automaton that is not already a plant. It never stores the product supervisor state.
+
+```csharp
+var options = new PlcGenerationOptions { SymbolicSupervisorEncoding = SymbolicSupervisorEncoding.DirectBdd };
+var plc = new PLCprogram(symSup, plants, events, options); // maxStates is not used in this mode
+```
+
+- The disablement `d_<ev>` of each controllable event is the negation of the UltraDES controllable guard `G_e`. For modular symbolic supervisors the disablements are combined with OR. The nodes of all events share one reduced table.
+- **ST, ST XML, SFC**: constant tables `bdd_var`, `bdd_low`, `bdd_high` (node `0` = FALSE, `1` = TRUE), a bit array `bdd_bits`, and a bounded `WHILE bdd_node > 1` traversal for each event.
+- **LD, FBD, IL, CIF, IEC 61499 arbiter**: the same table compiled bottom-up into a Boolean DAG with no loops, `bdd_n := (b AND high) OR (NOT b AND low)`. In CIF the specification components become synchronizing automata and the controllable edges get the guard `when not d_<ev>`. In IEC 61499 the arbiter reads the `STATE` outputs of the components and evaluates the DAG in an `EVAL_BDD` state on `SCAN`.
+- Each bit is the OR of the component state flags whose binary code has that bit set.
+- UltraDES 3.1.2 does not expose the BDD root handles or the variable-to-component mapping publicly. The generator reads those internal members by reflection and walks the nodes through the public `BddManager` API. If a future UltraDES version removes them, generation fails with `NotSupportedException`.
+- Known difference: in the compact architecture (`UseLayeredArchitecture = false`), the explicit product supervisor applies only one transition when two events are true in the same scan. Direct BDD follows each component, so it does not reproduce that loss of synchronism. The layered architecture fires at most one event per scan, and there both encodings match scan by scan.
+
 ---
 
 ## Building, Testing, and Running the Example
@@ -168,3 +205,24 @@ dotnet test UltraDES2PLC/UltraDES2PLC.sln --verbosity normal
 # Run the SDiM conveyor system example (exports all 7 formats into ./output/)
 dotnet run --project Example/Example.csproj
 ```
+
+---
+
+## Installation (NuGet)
+
+```bash
+dotnet add package UltraDES2PLC
+```
+
+The package targets .NET 8 and depends on [UltraDES](https://www.nuget.org/packages/UltraDES). It is licensed under Apache-2.0.
+
+## Releasing a NuGet Version
+
+Publishing is automated by [`.github/workflows/publish-nuget.yml`](.github/workflows/publish-nuget.yml), which runs whenever a tag matching `v*` is pushed:
+
+```bash
+git tag v1.0.0
+git push origin v1.0.0
+```
+
+The workflow restores, builds, and tests the solution, packs `UltraDES2PLC` with the tag version (`v1.0.0` → `1.0.0`; pre-releases such as `v1.1.0-beta.1` are supported), pushes the `.nupkg` and `.snupkg` to NuGet.org, and creates a GitHub Release with the packages attached. It requires a repository secret `NUGET_API_KEY` (a NuGet.org API key with push permission for `UltraDES2PLC`). It can also be started manually from **Actions > Publish NuGet package > Run workflow** with an optional version.

@@ -40,6 +40,13 @@ internal sealed class PlcVarDecl
         ArrayUpperBound = Math.Max(0, capacity - 1)
     };
 
+    public static PlcVarDecl BoolArray(string name, int capacity) => new()
+    {
+        Name = name,
+        Kind = PlcVarTypeKind.BoolArray,
+        ArrayUpperBound = Math.Max(0, capacity - 1)
+    };
+
     public static PlcVarDecl Derived(string name, string typeName) => new()
     {
         Name = name,
@@ -53,6 +60,7 @@ internal enum PlcVarTypeKind
     Bool,
     Int,
     IntArray,
+    BoolArray,
     Derived
 }
 
@@ -316,6 +324,12 @@ internal static class PlcOpenXmlBuilder
                             new XAttribute("lower", "0"),
                             new XAttribute("upper", v.ArrayUpperBound.ToString(CultureInfo.InvariantCulture))),
                         new XElement(Tc6 + "baseType", new XElement(Tc6 + "INT")))),
+                PlcVarTypeKind.BoolArray => new XElement(Tc6 + "type",
+                    new XElement(Tc6 + "array",
+                        new XElement(Tc6 + "dimension",
+                            new XAttribute("lower", "0"),
+                            new XAttribute("upper", v.ArrayUpperBound.ToString(CultureInfo.InvariantCulture))),
+                        new XElement(Tc6 + "baseType", new XElement(Tc6 + "BOOL")))),
                 PlcVarTypeKind.Derived => new XElement(Tc6 + "type",
                     new XElement(Tc6 + "derived", new XAttribute("name", v.DerivedTypeName!))),
                 _ => new XElement(Tc6 + "type", new XElement(Tc6 + "BOOL"))

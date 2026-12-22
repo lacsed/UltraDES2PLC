@@ -84,6 +84,9 @@ internal static class LadderDiagramGenerator
                 vars.Add(PlcVarDecl.Bool(SharedLatch(ev)));
         }
 
+        if (model.DirectBdd is { } bdd)
+            DirectBddCodeEmitter.AddDagVariables(bdd, vars);
+
         return vars;
     }
 
@@ -149,6 +152,12 @@ internal static class LadderDiagramGenerator
         }
 
         // Layer 3: Modular Supervisor Disablement (d_<ev> = OR of disabling supervisor states).
+        if (model.DirectBdd is not null)
+        {
+            EmitDirectBddDag(model, b, "Layer 3: Direct BDD disablement (bottom-up node evaluation)");
+        }
+        else
+        {
         var firstDisable = true;
         foreach (var c in model.ControllableEvents)
         {
@@ -166,6 +175,7 @@ internal static class LadderDiagramGenerator
                 branchIds[i] = b.AddContact(disabling[i].BoolVar, [0UL], rowOffset: i);
 
             b.AddCoil(c.DisableVar!, "none", branchIds);
+        }
         }
 
         // Layer 4: Event Arbitration — Reset anti-avalanche guard at start of dispatch.
@@ -340,6 +350,71 @@ internal static class LadderDiagramGenerator
         }
     }
 
+
+    /// <summary>
+    /// Direct BDD mode: evaluates the shared BDD node table bottom-up as a Boolean DAG, one rung per bit / node,
+    /// then assigns each d_&lt;ev&gt; from its root. No loops are required.
+    /// </summary>
+    private static void EmitDirectBddDag(DesControlModel model, LdBuilder b, string title)
+    {
+        var first = true;
+        foreach (var a in DirectBddCodeEmitter.BuildDag(model))
+        {
+            b.BeginNetwork($"{title}: {a.Target}", label: first ? "Disablement" : null);
+            first = false;
+            switch (a.Kind)
+            {
+                case DagKind.Bit:
+                {
+                    var ids = new ulong[a.OrTerms.Length];
+                    for (var i = 0; i < ids.Length; i++)
+                        ids[i] = b.AddContact(a.OrTerms[i], [0UL], rowOffset: i);
+                    b.AddCoil(a.Target, "none", ids);
+                    break;
+                }
+                case DagKind.Node:
+                {
+                    // (bit AND high) OR (NOT bit AND low)
+                    var ends = new List<ulong>();
+                    void Branch(bool negatedBit, string? child, bool childConst, int row)
+                    {
+                        if (child is null && !childConst)
+                            return; // child FALSE => branch never conducts
+                        var c = b.AddContact(a.Bit!, [0UL], negated: negatedBit, rowOffset: row);
+                        ends.Add(child is null ? c : b.AddContact(child, [c]));
+                    }
+                    Branch(false, a.High, a.HighConst, 0);
+                    Branch(true, a.Low, a.LowConst, 1);
+                    b.AddCoil(a.Target, "none", ends.ToArray());
+                    break;
+                }
+                case DagKind.Root:
+                {
+                    if (a.Bit is not null)
+                    {
+                        var c = b.AddContact(a.Bit, [0UL]);
+                        b.AddCoil(a.Target, "none", [c]);
+                    }
+                    else if (a.LowConst)
+                    {
+                        // Always disabled: drive the coil from a contact that is always closed is impossible without a TRUE
+                        // literal, so use NOT START OR START.
+                        var t = b.AddContact(model.StartVar, [0UL]);
+                        var f = b.AddContact(model.StartVar, [0UL], negated: true, rowOffset: 1);
+                        b.AddCoil(a.Target, "none", [t, f]);
+                    }
+                    else
+                    {
+                        var t = b.AddContact(model.StartVar, [0UL]);
+                        var f = b.AddContact(model.StartVar, [t], negated: true);
+                        b.AddCoil(a.Target, "none", [f]);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
     private static void BuildCompactLadder(DesControlModel model, LdBuilder b)
     {
         // Initialization rung.
@@ -389,6 +464,12 @@ internal static class LadderDiagramGenerator
         }
 
         // Modular disablement.
+        if (model.DirectBdd is not null)
+        {
+            EmitDirectBddDag(model, b, "Direct BDD disablement (bottom-up node evaluation)");
+        }
+        else
+        {
         var firstDis = true;
         foreach (var c in model.ControllableEvents)
         {
@@ -401,6 +482,7 @@ internal static class LadderDiagramGenerator
             for (var i = 0; i < disabling.Count; i++)
                 ids[i] = b.AddContact(disabling[i].BoolVar, [0UL], rowOffset: i);
             b.AddCoil(c.DisableVar!, "none", ids);
+        }
         }
 
         var sharedEvents = model.Events

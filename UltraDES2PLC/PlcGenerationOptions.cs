@@ -16,6 +16,25 @@ public enum EdgeTriggerMode
 }
 
 /// <summary>
+/// Encoding used for <c>UltraDES.Symbolic.SymbolicSupervisor</c> instances passed to <see cref="PLCprogram"/>.
+/// </summary>
+public enum SymbolicSupervisorEncoding
+{
+    /// <summary>
+    /// Materialize each symbolic supervisor as an explicit <c>DeterministicFiniteAutomaton</c>
+    /// (<c>ToDeterministicFiniteAutomaton</c>) and track its product state in the PLC (default).
+    /// </summary>
+    ExplicitAutomaton,
+
+    /// <summary>
+    /// Compile the BDD of each symbolic supervisor directly into the PLC: the PLC tracks the small
+    /// component automata (plants and specifications) and evaluates shared BDD node tables of the
+    /// controllable-event disablement predicates. <c>ToDeterministicFiniteAutomaton</c> is never called.
+    /// </summary>
+    DirectBdd
+}
+
+/// <summary>
 /// Configures Supervisory Control Theory (SCT) to PLC code generation behavior across all target formats.
 /// </summary>
 public class PlcGenerationOptions
@@ -73,4 +92,10 @@ public class PlcGenerationOptions
     /// Includes explanatory comments / section headers in generated code and XML documents.
     /// </summary>
     public bool IncludeComments { get; set; } = true;
+
+    /// <summary>
+    /// Encoding of symbolic (BDD) supervisors created through the <c>SymbolicSupervisor</c> constructors of
+    /// <see cref="PLCprogram"/>. Ignored for programs built from explicit automata. Default: <see cref="SymbolicSupervisorEncoding.ExplicitAutomaton"/>.
+    /// </summary>
+    public SymbolicSupervisorEncoding SymbolicSupervisorEncoding { get; set; } = SymbolicSupervisorEncoding.ExplicitAutomaton;
 }
