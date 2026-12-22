@@ -1,3 +1,4 @@
+using UltraDES.Symbolic;
 using System.Xml.Linq;
 using UltraDES;
 using Xunit;
@@ -11,14 +12,14 @@ namespace UltraDES2PLC.Tests;
 /// </summary>
 public class UltraDES3IntegrationTests
 {
-    private static readonly SdimParts Sdim = BuildSdim();
+    internal static readonly SdimParts Sdim = BuildSdim();
 
-    private sealed record SdimParts(
+    internal sealed record SdimParts(
         DeterministicFiniteAutomaton[] Plants,
         DeterministicFiniteAutomaton[] Specs,
         Event[] Events);
 
-    private static SdimParts BuildSdim()
+    internal static SdimParts BuildSdim()
     {
         var s = Enumerable.Range(1, 7).Select(i => new State($"s{i}", i == 1 ? Marking.Marked : Marking.Unmarked)).ToArray();
         var (s1, s2, s3, s4, s5, s6, s7) = (s[0], s[1], s[2], s[3], s[4], s[5], s[6]);
@@ -62,7 +63,7 @@ public class UltraDES3IntegrationTests
     private static PLCprogram Program(DeterministicFiniteAutomaton[] sups) =>
         new(sups, Sdim.Plants, Sdim.Events) { ProjectName = "ud3.project", PouName = "UD3_PRG" };
 
-    private static void AssertAllFormatsWellFormed(PLCprogram plc)
+    internal static void AssertAllFormatsWellFormed(PLCprogram plc)
     {
         Assert.NotNull(XDocument.Parse(plc.ToPlcOpenXml()));
         Assert.NotNull(XDocument.Parse(plc.ToCodesysXml()));
@@ -139,4 +140,191 @@ internal static class UltraDES3IntegrationTestExtensions
     /// <summary>Removes IEC 61131-3 block comments, which may legitimately quote raw UltraDES names.</summary>
     public static string StripComments(this string code) =>
         System.Text.RegularExpressions.Regex.Replace(code, @"\(\*[\s\S]*?\*\)", string.Empty);
+}
+
+public class DirectSymbolicSupervisorTests
+{
+    private static readonly UltraDES3IntegrationTests.SdimParts Sdim = UltraDES3IntegrationTests.BuildSdim();
+
+    private static SymbolicSupervisor SymbolicMonolithic() =>
+        DeterministicFiniteAutomaton.SymbolicMonolithicSupervisor(Sdim.Plants, Sdim.Specs, null);
+
+    private static IReadOnlyList<SymbolicSupervisor> SymbolicModular() =>
+        DeterministicFiniteAutomaton.CompositionalModularSymbolicSupervisor(Sdim.Plants, Sdim.Specs, null);
+
+    private static string Normalize(string code) =>
+        System.Text.RegularExpressions.Regex.Replace(code.StripComments(), @"\s+", " ").Trim();
+
+    /// <summary>
+    /// Runs both programs through the same sequence of scans, pulsing the given uncontrollable sensor
+    /// signals, and asserts that every observable BOOL/INT variable has the same value after each scan.
+    /// </summary>
+    private static void AssertSimulationEquivalent(PLCprogram expected, PLCprogram actual, string[] observed, string?[] pulses)
+    {
+        var a = StructuredTextSimulator.Parse(expected.ToStructuredText());
+        var b = StructuredTextSimulator.Parse(actual.ToStructuredText());
+        for (var scan = 0; scan < pulses.Length; scan++)
+        {
+            if (pulses[scan] is { } p)
+            {
+                a.SetBool(p, true);
+                b.SetBool(p, true);
+            }
+            a.ExecuteScan();
+            b.ExecuteScan();
+            foreach (var v in observed)
+            {
+                Assert.True(a.HasVar(v), $"Variable '{v}' not found in generated ST.");
+                Assert.True(b.HasVar(v), $"Variable '{v}' not found in generated ST.");
+                Assert.True(a.GetBool(v) == b.GetBool(v), $"Scan {scan}: '{v}' differs ({a.GetBool(v)} vs {b.GetBool(v)}).");
+            }
+            if (pulses[scan] is { } q)
+            {
+                a.SetBool(q, false);
+                b.SetBool(q, false);
+            }
+        }
+    }
+
+    private static readonly string[] SdimObserved =
+    [
+        "ep", "cf", "ce", "cd", "ee", "ed",
+        "d_ep", "d_cf", "d_ce", "d_cd", "d_ee", "d_ed",
+        "EP_s1", "EP_s2", "EP_s3", "EP_s4", "EC_s1", "EC_s2", "EC_s3", "EC_s4", "EC_s5", "EC_s6", "EC_s7"
+    ];
+
+    private static readonly string?[] SdimPulses =
+        [null, "p_sp_r", null, "p_sp_f", null, "p_cg", null, "p_spos", null, "p_sed_r", null, null];
+
+    [Fact]
+    public void SingleSymbolicSupervisor_Direct_MatchesExplicitMonolithicSupervisor()
+    {
+        var mono = DeterministicFiniteAutomaton.MonolithicSupervisor(Sdim.Plants, Sdim.Specs, true);
+        var expected = new PLCprogram([mono], Sdim.Plants, Sdim.Events);
+        var direct = new PLCprogram(SymbolicMonolithic(), Sdim.Plants, Sdim.Events);
+
+        Assert.Equal(Normalize(expected.ToStructuredText()), Normalize(direct.ToStructuredText()));
+        Assert.Contains("SymSup", direct.ToStructuredText());
+        AssertSimulationEquivalent(expected, direct, SdimObserved, SdimPulses);
+        UltraDES3IntegrationTests.AssertAllFormatsWellFormed(direct);
+
+        // IEnumerable inputs (lists) are accepted as well.
+        var fromLists = new PLCprogram(SymbolicMonolithic(), Sdim.Plants.ToList(), Sdim.Events.ToList());
+        Assert.Equal(Normalize(direct.ToStructuredText()), Normalize(fromLists.ToStructuredText()));
+    }
+
+    [Fact]
+    public void SingleSymbolicSupervisor_Direct_WithOptions_MatchesExplicitMonolithicSupervisor()
+    {
+        var options = new PlcGenerationOptions
+        {
+            UseLayeredArchitecture = false,
+            EnableEventQueue = false,
+            EnableEdgeDetection = true,
+            ControllableEventPriority = ["cf", "ep"]
+        };
+        var mono = DeterministicFiniteAutomaton.MonolithicSupervisor(Sdim.Plants, Sdim.Specs, true);
+        var expected = new PLCprogram([mono], Sdim.Plants, Sdim.Events, options);
+        var direct = new PLCprogram(SymbolicMonolithic(), Sdim.Plants, Sdim.Events, options);
+
+        Assert.Equal(Normalize(expected.ToStructuredText()), Normalize(direct.ToStructuredText()));
+        AssertSimulationEquivalent(expected, direct, SdimObserved, SdimPulses);
+        UltraDES3IntegrationTests.AssertAllFormatsWellFormed(direct);
+
+        var nullOptions = new PLCprogram(SymbolicMonolithic(), Sdim.Plants, Sdim.Events, (PlcGenerationOptions?)null);
+        Assert.Equal(Normalize(new PLCprogram(SymbolicMonolithic(), Sdim.Plants, Sdim.Events).ToStructuredText()), Normalize(nullOptions.ToStructuredText()));
+    }
+
+    [Fact]
+    public void ModularSymbolicSupervisors_Direct_MatchExplicitlyMaterializedSupervisors()
+    {
+        var modular = SymbolicModular();
+        Assert.True(modular.Count > 1);
+        var materialized = modular.Select(s => s.ToDeterministicFiniteAutomaton(1_000_000)).ToArray();
+
+        var expected = new PLCprogram(materialized, Sdim.Plants, Sdim.Events);
+        var direct = new PLCprogram(modular, Sdim.Plants, Sdim.Events);
+
+        Assert.Equal(Normalize(expected.ToStructuredText()), Normalize(direct.ToStructuredText()));
+        AssertSimulationEquivalent(expected, direct, SdimObserved, SdimPulses);
+        UltraDES3IntegrationTests.AssertAllFormatsWellFormed(direct);
+
+        // Distinct UltraDES names (SymSup(...)) are kept for each modular supervisor.
+        var names = materialized.Select(m => m.Name).ToList();
+        Assert.Equal(names.Count, names.Distinct().Count());
+        var st = direct.ToStructuredText();
+        foreach (var n in names)
+            Assert.Contains(n, st);
+
+        // The modular symbolic supervisors realize the same closed-loop control as the monolithic one.
+        var mono = new PLCprogram([DeterministicFiniteAutomaton.MonolithicSupervisor(Sdim.Plants, Sdim.Specs, true)], Sdim.Plants, Sdim.Events);
+        AssertSimulationEquivalent(mono, direct, SdimObserved, SdimPulses);
+    }
+
+    [Fact]
+    public void ModularSymbolicSupervisors_Direct_WithOptions_GenerateAllFormats()
+    {
+        var options = new PlcGenerationOptions { UseLayeredArchitecture = true, EnableEventQueue = true, EventQueueCapacity = 8 };
+        var modular = SymbolicModular();
+        var materialized = modular.Select(s => s.ToDeterministicFiniteAutomaton(1_000_000)).ToArray();
+
+        var expected = new PLCprogram(materialized, Sdim.Plants, Sdim.Events, options);
+        var direct = new PLCprogram(modular, Sdim.Plants, Sdim.Events, options);
+
+        Assert.Equal(Normalize(expected.ToStructuredText()), Normalize(direct.ToStructuredText()));
+        AssertSimulationEquivalent(expected, direct, SdimObserved, SdimPulses);
+        UltraDES3IntegrationTests.AssertAllFormatsWellFormed(direct);
+    }
+
+    [Fact]
+    public void SymbolicSupervisors_NullArguments_ThrowArgumentNullException()
+    {
+        var sym = SymbolicMonolithic();
+        var mods = SymbolicModular();
+
+        Assert.Equal("supervisor", Assert.Throws<ArgumentNullException>(() => new PLCprogram((SymbolicSupervisor)null!, Sdim.Plants, Sdim.Events)).ParamName);
+        Assert.Equal("plants", Assert.Throws<ArgumentNullException>(() => new PLCprogram(sym, null!, Sdim.Events)).ParamName);
+        Assert.Equal("events", Assert.Throws<ArgumentNullException>(() => new PLCprogram(sym, Sdim.Plants, null!)).ParamName);
+        Assert.Equal("plants", Assert.Throws<ArgumentNullException>(() => new PLCprogram(sym, null!, Sdim.Events, new PlcGenerationOptions())).ParamName);
+
+        Assert.Equal("supervisors", Assert.Throws<ArgumentNullException>(() => new PLCprogram((IEnumerable<SymbolicSupervisor>)null!, Sdim.Plants, Sdim.Events)).ParamName);
+        Assert.Equal("plants", Assert.Throws<ArgumentNullException>(() => new PLCprogram(mods, null!, Sdim.Events)).ParamName);
+        Assert.Equal("events", Assert.Throws<ArgumentNullException>(() => new PLCprogram(mods, Sdim.Plants, null!, new PlcGenerationOptions())).ParamName);
+
+        var withNull = mods.Concat([null!]).ToList();
+        var ex = Assert.Throws<ArgumentException>(() => new PLCprogram(withNull, Sdim.Plants, Sdim.Events));
+        Assert.Equal("supervisors", ex.ParamName);
+    }
+
+    [Fact]
+    public void SymbolicSupervisors_EmptySupervisorOrInvalidMaxStates_AreRejected()
+    {
+        var s1 = new State("s1", Marking.Marked);
+        var s2 = new State("s2", Marking.Unmarked);
+        var s3 = new State("s3", Marking.Unmarked);
+        var empty = DeterministicFiniteAutomaton.SymbolicMonolithicSupervisor(
+            Sdim.Plants,
+            [new DeterministicFiniteAutomaton(new Transition[] { (s1, Sdim.Events[1], s2), (s2, Sdim.Events[2], s3) }, s1, "bad")],
+            null);
+        Assert.True(empty.IsEmpty);
+
+        var ex = Assert.Throws<ArgumentException>(() => new PLCprogram(empty, Sdim.Plants, Sdim.Events));
+        Assert.Equal("supervisor", ex.ParamName);
+        Assert.Throws<ArgumentException>(() => new PLCprogram([SymbolicMonolithic(), empty], Sdim.Plants, Sdim.Events));
+
+        Assert.Throws<ArgumentOutOfRangeException>(() => new PLCprogram(SymbolicMonolithic(), Sdim.Plants, Sdim.Events, maxStates: 0));
+        Assert.Throws<InvalidOperationException>(() => new PLCprogram(SymbolicMonolithic(), Sdim.Plants, Sdim.Events, maxStates: 10));
+    }
+
+    [Fact]
+    public void ModularSymbolicSupervisors_RepeatedSupervisor_KeepsDistinctIndexedStateVariables()
+    {
+        var sym = SymbolicMonolithic();
+        var direct = new PLCprogram([sym, sym], Sdim.Plants, Sdim.Events);
+        var st = direct.ToStructuredText();
+
+        Assert.Contains("s00_", st);
+        Assert.Contains("s01_", st);
+        UltraDES3IntegrationTests.AssertAllFormatsWellFormed(direct);
+    }
 }

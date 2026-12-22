@@ -151,6 +151,27 @@ plc.ToCifFile("output/SDiM.cif");
 
 All export methods also have in-memory string/object counterparts (`ToPlcOpenXml()`, `ToCodesysXml()`, `ToStructuredText()`, `ToInstructionList()`, `ToIec61499()`, `ToCif()`, etc.).
 
+### Symbolic (BDD) Supervisors from UltraDES 3.x
+
+Symbolic supervisors (`UltraDES.Symbolic.SymbolicSupervisor`) can be passed directly to `PLCprogram`. They are materialized internally with `ToDeterministicFiniteAutomaton(maxStates)` (default limit: 1,000,000 reachable states) and keep their UltraDES name (`SymSup(...)`).
+
+```csharp
+using UltraDES;
+using UltraDES.Symbolic;
+using UltraDES2PLC;
+
+// Monolithic symbolic supervisor
+SymbolicSupervisor symSup = DeterministicFiniteAutomaton.SymbolicMonolithicSupervisor(plants, specs, null);
+var plcFromSymbolic = new PLCprogram(symSup, plants, events);
+
+// Modular symbolic supervisors (optional PlcGenerationOptions and maxStates)
+IReadOnlyList<SymbolicSupervisor> symMods =
+    DeterministicFiniteAutomaton.CompositionalModularSymbolicSupervisor(plants, specs, null);
+var plcFromModularSymbolic = new PLCprogram(symMods, plants, events, options);
+
+string st = plcFromSymbolic.ToStructuredText(); // all 7 export formats are available
+```
+
 ---
 
 ## Building, Testing, and Running the Example
