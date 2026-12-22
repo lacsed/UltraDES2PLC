@@ -34,7 +34,7 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="UltraDES" Version="2.2.3" />
+    <PackageReference Include="UltraDES" Version="3.1.2" />
   </ItemGroup>
 
   <ItemGroup>
