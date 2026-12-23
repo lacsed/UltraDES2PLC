@@ -5,9 +5,10 @@ name: Publish NuGet package
 # without the leading "v". Can also be started manually from Actions with an
 # optional version (defaults to the tag, when run on a tag).
 #
-# Requires the repository secret NUGET_API_KEY (a nuget.org API key with push
-# permission for UltraDES2PLC). Versions already on nuget.org are skipped
-# (--skip-duplicate).
+# Publishing uses NuGet Trusted Publishing (OIDC). No long-lived API key is stored.
+# The nuget.org Trusted Publishing policy must name this workflow file
+# (publish-nuget.yml) and leave the environment blank.
+# Versions already on nuget.org are skipped (--skip-duplicate).
 
 on:
   push:
@@ -22,6 +23,7 @@ on:
 
 permissions:
   contents: write # create the GitHub Release and attach the packages
+  id-token: write # required by NuGet/login to request the GitHub OIDC token
 
 concurrency:
   group: publish-nuget-${{ github.ref }}
@@ -93,18 +95,15 @@ jobs:
           dotnet pack UltraDES2PLC/UltraDES2PLC.csproj -c Release --no-build -p:PackageVersion=${{ steps.version.outputs.version }} -o ./nupkg
           ls -l ./nupkg
 
-      - name: Check that the NUGET_API_KEY secret is set
-        env:
-          NUGET_API_KEY: ${{ secrets.NUGET_API_KEY }}
-        run: |
-          if [[ -z "${NUGET_API_KEY}" ]]; then
-            echo "::error::The repository secret NUGET_API_KEY is not set. Create an API key on nuget.org (Account > API Keys, push permission, glob pattern UltraDES2PLC*) and add it under Settings > Secrets and variables > Actions > New repository secret, named NUGET_API_KEY. Then re-run this workflow."
-            exit 1
-          fi
+      - name: Log in to nuget.org (Trusted Publishing)
+        id: login
+        uses: NuGet/login@v1
+        with:
+          user: lucasvra
 
       - name: Push packages to nuget.org
         env:
-          NUGET_API_KEY: ${{ secrets.NUGET_API_KEY }}
+          NUGET_API_KEY: ${{ steps.login.outputs.NUGET_API_KEY }}
         run: |
           set -euo pipefail
           cd nupkg
