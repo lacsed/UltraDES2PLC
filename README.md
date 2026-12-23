@@ -225,4 +225,6 @@ git tag v1.0.0
 git push origin v1.0.0
 ```
 
-The workflow restores, builds, and tests the solution, packs `UltraDES2PLC` with the tag version (`v1.0.0` → `1.0.0`; pre-releases such as `v1.1.0-beta.1` are supported), pushes the `.nupkg` and `.snupkg` to NuGet.org, and creates a GitHub Release with the packages attached. It requires a repository secret `NUGET_API_KEY` (a NuGet.org API key with push permission for `UltraDES2PLC`). It can also be started manually from **Actions > Publish NuGet package > Run workflow** with an optional version.
+The workflow restores, builds, and tests the solution, packs `UltraDES2PLC` with the tag version (`v1.0.0` → `1.0.0`; pre-releases such as `v1.1.0-beta.1` are supported), pushes the `.nupkg` and `.snupkg` to NuGet.org, and creates a GitHub Release with the packages attached. It can also be started manually from **Actions > Publish NuGet package > Run workflow** with an optional version.
+
+Like UltraDES, UltraDES2PLC uses NuGet Trusted Publishing (OIDC), so no API key is stored in the repository. The nuget.org Trusted Publishing policy must be bound to `publish-nuget.yml` with no environment specified.
