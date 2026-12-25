@@ -82,7 +82,8 @@ internal static class DirectBddCodeEmitter
                 sb.AppendLine($"{indent}{c.DisableVar} := {(root == 1 ? "TRUE" : "FALSE")};");
                 continue;
             }
-            sb.AppendLine($"{indent}{NodeVar} := {root}; (* d_{c.RawName} *)");
+            var note = comments ? $" (* {c.DisableVar} *)" : string.Empty;
+            sb.AppendLine($"{indent}{NodeVar} := {root};{note}");
             sb.AppendLine($"{indent}WHILE {NodeVar} > 1 DO");
             sb.AppendLine($"{indent}    IF {BitsArray}[{VarTable}[{NodeVar}]] THEN");
             sb.AppendLine($"{indent}        {NodeVar} := {HighTable}[{NodeVar}];");

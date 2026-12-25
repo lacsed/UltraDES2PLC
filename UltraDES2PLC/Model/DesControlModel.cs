@@ -16,7 +16,8 @@ internal sealed class DesControlModel
         PlcGenerationOptions options,
         string pouName,
         string projectName,
-        DirectBddInput? directBdd = null)
+        DirectBddInput? directBdd = null,
+        IdentifierSanitizer? sanitizer = null)
     {
         ArgumentNullException.ThrowIfNull(supervisors);
         ArgumentNullException.ThrowIfNull(plants);
@@ -28,7 +29,7 @@ internal sealed class DesControlModel
         PouName = IdentifierSanitizer.SanitizeIecBase(pouName, "DES_PRG");
         ProjectName = string.IsNullOrWhiteSpace(projectName) ? "ultrades.project" : projectName;
 
-        var sanitizer = new IdentifierSanitizer();
+        sanitizer ??= new IdentifierSanitizer();
 
         // Reserve core system variable names first so user names never collide with them.
         StartVar = sanitizer.Reserve("START", "sys");

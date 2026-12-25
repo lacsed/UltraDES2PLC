@@ -121,12 +121,14 @@ internal static class StructuredTextGenerator
         return vars;
     }
 
-    private static string FormatStVarDecl(PlcVarDecl v) => v.Kind switch
+    internal static string FormatStVarDecl(PlcVarDecl v) => v.Kind switch
     {
         PlcVarTypeKind.Bool when v.InitialValue is not null => $"{v.Name} : BOOL := {v.InitialValue};",
         PlcVarTypeKind.Bool => $"{v.Name} : BOOL;",
         PlcVarTypeKind.Int when v.InitialValue is not null => $"{v.Name} : INT := {v.InitialValue};",
         PlcVarTypeKind.Int => $"{v.Name} : INT;",
+        PlcVarTypeKind.DInt when v.InitialValue is not null => $"{v.Name} : DINT := {v.InitialValue};",
+        PlcVarTypeKind.DInt => $"{v.Name} : DINT;",
         PlcVarTypeKind.IntArray => $"{v.Name} : ARRAY[0..{v.ArrayUpperBound}] OF INT;",
         PlcVarTypeKind.BoolArray => $"{v.Name} : ARRAY[0..{v.ArrayUpperBound}] OF BOOL;",
         PlcVarTypeKind.Derived => $"{v.Name} : {v.DerivedTypeName};",
@@ -483,11 +485,12 @@ internal static class StructuredTextGenerator
         return sb.ToString();
     }
 
-    private static void AppendDisablementAssignments(StringBuilder sb, DesControlModel model, string indent)
+    internal static void AppendDisablementAssignments(StringBuilder sb, DesControlModel model, string indent,
+        bool? comments = null, bool includeTableInit = true)
     {
         if (model.DirectBdd is not null)
         {
-            sb.Append(DirectBddCodeEmitter.BuildStEvaluation(model, indent, model.Options.IncludeComments));
+            sb.Append(DirectBddCodeEmitter.BuildStEvaluation(model, indent, comments ?? model.Options.IncludeComments, includeTableInit));
             return;
         }
 
@@ -593,7 +596,7 @@ internal static class StructuredTextGenerator
         return parts.Count == 1 ? parts[0] : "(" + string.Join(" AND ", parts) + ")";
     }
 
-    private static void AppendAutomatonCase(StringBuilder sb, DesAutomatonModel automaton, string indent, bool comments)
+    internal static void AppendAutomatonCase(StringBuilder sb, DesAutomatonModel automaton, string indent, bool comments)
     {
         var byOrigin = automaton.StateChangeTransitions
             .GroupBy(t => t.Origin)

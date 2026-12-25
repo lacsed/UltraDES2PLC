@@ -33,6 +33,8 @@ internal sealed class PlcVarDecl
         InitialValue = initialValue?.ToString(CultureInfo.InvariantCulture)
     };
 
+    public static PlcVarDecl DInt(string name) => new() { Name = name, Kind = PlcVarTypeKind.DInt };
+
     public static PlcVarDecl IntArray(string name, int capacity) => new()
     {
         Name = name,
@@ -59,10 +61,14 @@ internal enum PlcVarTypeKind
 {
     Bool,
     Int,
+    DInt,
     IntArray,
     BoolArray,
     Derived
 }
+
+internal sealed record PlcFunctionBlock(string Name, IReadOnlyList<PlcVarDecl> Inputs,
+    IReadOnlyList<PlcVarDecl> Outputs, IReadOnlyList<PlcVarDecl> Locals, XElement Body);
 
 /// <summary>
 /// Builds strictly conforming Portable PLCopen XML TC6 2.01 and CODESYS V3.5 SP21 Patch 5 XML documents.
@@ -78,14 +84,15 @@ internal static class PlcOpenXmlBuilder
         string pouName,
         IEnumerable<PlcVarDecl> localVars,
         XElement bodyLanguageElement,
-        XmlExportOptions? options)
+        XmlExportOptions? options,
+        PlcFunctionBlock? block = null)
     {
         var timestamp = (options?.Timestamp ?? DateTime.UtcNow).ToUniversalTime();
         var timestampStr = timestamp.ToString("yyyy-MM-ddTHH:mm:ss.fffffff", CultureInfo.InvariantCulture);
 
         return profile == XmlProfile.CodesysV35Sp21
-            ? BuildCodesysProject(projectName, pouName, localVars, bodyLanguageElement, options, timestampStr)
-            : BuildPortableProject(projectName, pouName, localVars, bodyLanguageElement, options, timestampStr);
+            ? BuildCodesysProject(projectName, pouName, localVars, bodyLanguageElement, options, timestampStr, block)
+            : BuildPortableProject(projectName, pouName, localVars, bodyLanguageElement, options, timestampStr, block);
     }
 
     private static XDocument BuildPortableProject(
@@ -94,7 +101,8 @@ internal static class PlcOpenXmlBuilder
         IEnumerable<PlcVarDecl> localVars,
         XElement bodyLanguageElement,
         XmlExportOptions? options,
-        string timestampStr)
+        string timestampStr,
+        PlcFunctionBlock? block)
     {
         var opt = options ?? new XmlExportOptions();
 
@@ -121,7 +129,7 @@ internal static class PlcOpenXmlBuilder
             contentHeader,
             new XElement(Tc6 + "types",
                 new XElement(Tc6 + "dataTypes"),
-                new XElement(Tc6 + "pous", pou)),
+                new XElement(Tc6 + "pous", block is null ? null : BuildFunctionBlock(block, null), pou)),
             new XElement(Tc6 + "instances",
                 new XElement(Tc6 + "configurations")));
 
@@ -134,11 +142,13 @@ internal static class PlcOpenXmlBuilder
         IEnumerable<PlcVarDecl> localVars,
         XElement bodyLanguageElement,
         XmlExportOptions? options,
-        string timestampStr)
+        string timestampStr,
+        PlcFunctionBlock? block)
     {
         var appGuid = Guid.NewGuid().ToString("D");
         var libGuid = Guid.NewGuid().ToString("D");
         var pouGuid = Guid.NewGuid().ToString("D");
+        var blockGuid = block is null ? null : Guid.NewGuid().ToString("D");
         var taskGuid = Guid.NewGuid().ToString("D");
 
         var companyName = options is null ? string.Empty : (options.CompanyName ?? string.Empty);
@@ -248,6 +258,10 @@ internal static class PlcOpenXmlBuilder
                 new XElement(Tc6 + "addData",
                     BuildObjectIdData(libGuid))));
 
+        static XElement PouData(XElement element) => new(Tc6 + "data",
+            new XAttribute("name", "http://www.3s-software.com/plcopenxml/pou"),
+            new XAttribute("handleUnknown", "implementation"), element);
+
         var applicationData = new XElement(Tc6 + "data",
             new XAttribute("name", "http://www.3s-software.com/plcopenxml/application"),
             new XAttribute("handleUnknown", "implementation"),
@@ -255,10 +269,8 @@ internal static class PlcOpenXmlBuilder
                 new XAttribute("name", "Application"),
                 mainTask,
                 new XElement(Tc6 + "addData",
-                    new XElement(Tc6 + "data",
-                        new XAttribute("name", "http://www.3s-software.com/plcopenxml/pou"),
-                        new XAttribute("handleUnknown", "implementation"),
-                        pou),
+                    block is null ? null : PouData(BuildFunctionBlock(block, blockGuid)),
+                    PouData(pou),
                     librariesData,
                     BuildObjectIdData(appGuid))));
 
@@ -272,6 +284,9 @@ internal static class PlcOpenXmlBuilder
                     new XElement(Tc6 + "Object",
                         new XAttribute("Name", "Library Manager"),
                         new XAttribute("ObjectId", libGuid)),
+                    block is null ? null : new XElement(Tc6 + "Object",
+                        new XAttribute("Name", block.Name),
+                        new XAttribute("ObjectId", blockGuid!)),
                     new XElement(Tc6 + "Object",
                         new XAttribute("Name", pouName),
                         new XAttribute("ObjectId", pouGuid)),
@@ -300,16 +315,12 @@ internal static class PlcOpenXmlBuilder
             new XElement(Tc6 + "ld", new XElement(Tc6 + "scaling", new XAttribute("x", "1"), new XAttribute("y", "1"))),
             new XElement(Tc6 + "sfc", new XElement(Tc6 + "scaling", new XAttribute("x", "1"), new XAttribute("y", "1"))));
 
-    private static XElement BuildPouElement(
-        string pouName,
-        IEnumerable<PlcVarDecl> localVars,
-        XElement bodyLanguageElement,
-        string? pouGuid)
+    private static XElement BuildVariables(string section, IEnumerable<PlcVarDecl> variables)
     {
-        var localVarsElement = new XElement(Tc6 + "localVars");
+        var result = new XElement(Tc6 + section);
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        foreach (var v in localVars)
+        foreach (var v in variables)
         {
             if (!seen.Add(v.Name))
                 continue;
@@ -318,6 +329,7 @@ internal static class PlcOpenXmlBuilder
             {
                 PlcVarTypeKind.Bool => new XElement(Tc6 + "type", new XElement(Tc6 + "BOOL")),
                 PlcVarTypeKind.Int => new XElement(Tc6 + "type", new XElement(Tc6 + "INT")),
+                PlcVarTypeKind.DInt => new XElement(Tc6 + "type", new XElement(Tc6 + "DINT")),
                 PlcVarTypeKind.IntArray => new XElement(Tc6 + "type",
                     new XElement(Tc6 + "array",
                         new XElement(Tc6 + "dimension",
@@ -345,13 +357,28 @@ internal static class PlcOpenXmlBuilder
                     new XElement(Tc6 + "simpleValue", new XAttribute("value", v.InitialValue))));
             }
 
-            localVarsElement.Add(varElement);
+            result.Add(varElement);
         }
+        return result;
+    }
 
+    private static XElement BuildFunctionBlock(PlcFunctionBlock block, string? guid) =>
+        BuildPouElement(block.Name, block.Locals, block.Body, guid, block);
+
+    private static XElement BuildPouElement(
+        string pouName,
+        IEnumerable<PlcVarDecl> localVars,
+        XElement bodyLanguageElement,
+        string? pouGuid,
+        PlcFunctionBlock? block = null)
+    {
         var pou = new XElement(Tc6 + "pou",
             new XAttribute("name", pouName),
-            new XAttribute("pouType", "program"),
-            new XElement(Tc6 + "interface", localVarsElement),
+            new XAttribute("pouType", block is null ? "program" : "functionBlock"),
+            new XElement(Tc6 + "interface",
+                block is null ? null : BuildVariables("inputVars", block.Inputs),
+                block is null ? null : BuildVariables("outputVars", block.Outputs),
+                BuildVariables("localVars", localVars)),
             new XElement(Tc6 + "body", bodyLanguageElement));
 
         if (pouGuid is not null)

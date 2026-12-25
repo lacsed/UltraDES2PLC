@@ -58,8 +58,16 @@ internal sealed class StructuredTextSimulator
     public int GetInt(string name) =>
         _ints.TryGetValue(name, out var val) ? val : throw new KeyNotFoundException($"INT variable '{name}' not declared.");
 
+    public void SetInt(string name, int value)
+    {
+        if (!_ints.ContainsKey(name))
+            throw new KeyNotFoundException($"Integer variable '{name}' not declared.");
+        _ints[name] = value;
+    }
+
     public bool HasVar(string name) =>
-        _bools.ContainsKey(name) || _ints.ContainsKey(name) || _intArrays.ContainsKey(name) || _edgeDetectors.ContainsKey(name);
+        _bools.ContainsKey(name) || _ints.ContainsKey(name) || _intArrays.ContainsKey(name) ||
+        _boolArrays.ContainsKey(name) || _edgeDetectors.ContainsKey(name);
 
     private void ExecuteStmt(Stmt stmt)
     {
@@ -318,8 +326,9 @@ internal sealed class StructuredTextSimulator
 
         public StructuredTextSimulator ParseProgram()
         {
-            ExpectKeyword("PROGRAM");
-            _ = Next(); // program name
+            var block = MatchKeyword("FUNCTION_BLOCK");
+            if (!block) ExpectKeyword("PROGRAM");
+            _ = Next(); // first POU name; a following wrapper is not part of the scan
 
             var bools = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
             var ints = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
@@ -327,8 +336,17 @@ internal sealed class StructuredTextSimulator
             var boolArrays = new Dictionary<string, bool[]>(StringComparer.OrdinalIgnoreCase);
             var edgeDetectors = new Dictionary<string, EdgeDetectorState>(StringComparer.OrdinalIgnoreCase);
 
-            ExpectKeyword("VAR");
-            while (!MatchKeyword("END_VAR"))
+            while (MatchKeyword("VAR") || MatchKeyword("VAR_INPUT") || MatchKeyword("VAR_OUTPUT"))
+            {
+                while (!MatchKeyword("END_VAR")) ParseDeclaration();
+            }
+
+            var end = block ? "END_FUNCTION_BLOCK" : "END_PROGRAM";
+            var statements = ParseStmtList([end]);
+            ExpectKeyword(end);
+            return new StructuredTextSimulator(bools, ints, intArrays, boolArrays, edgeDetectors, statements);
+
+            void ParseDeclaration()
             {
                 var name = Next().Text;
                 ExpectSym(":");
@@ -339,7 +357,7 @@ internal sealed class StructuredTextSimulator
                         init = Next().Text.Equals("TRUE", StringComparison.OrdinalIgnoreCase);
                     bools[name] = init;
                 }
-                else if (MatchKeyword("INT"))
+                else if (MatchKeyword("INT") || MatchKeyword("DINT"))
                 {
                     var init = 0;
                     if (MatchSym(":="))
@@ -377,11 +395,6 @@ internal sealed class StructuredTextSimulator
                 }
                 ExpectSym(";");
             }
-
-            var statements = ParseStmtList(["END_PROGRAM"]);
-            ExpectKeyword("END_PROGRAM");
-
-            return new StructuredTextSimulator(bools, ints, intArrays, boolArrays, edgeDetectors, statements);
         }
 
         private List<Stmt> ParseStmtList(string[] stopKeywords)

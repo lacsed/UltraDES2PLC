@@ -213,7 +213,7 @@ public class PLCprogram
         set => _generationOptions = value ?? throw new ArgumentNullException(nameof(value));
     }
 
-    private DesControlModel BuildModel()
+    internal DesControlModel BuildModel(IdentifierSanitizer? names = null)
     {
         if (_symbolicSupervisors is not null &&
             _generationOptions.SymbolicSupervisorEncoding == SymbolicSupervisorEncoding.DirectBdd)
@@ -221,12 +221,28 @@ public class PLCprogram
             var extras = DirectBddCompiler.FindExtraComponents(_symbolicSupervisors, _plants);
             return new DesControlModel(
                 extras.ToArray(), _plants, _events, _generationOptions, PouName, ProjectName,
-                new DirectBddInput(_symbolicSupervisors, extras));
+                new DirectBddInput(_symbolicSupervisors, extras), names);
         }
 
         _supervisors ??= _symbolicSupervisors is not null ? MaterializedSymbolicSupervisors() : [];
-        return new DesControlModel(_supervisors, _plants, _events, _generationOptions, PouName, ProjectName);
+        return new DesControlModel(_supervisors, _plants, _events, _generationOptions, PouName, ProjectName, sanitizer: names);
     }
+
+    /// <summary>Generates a supervisory shield, its scheduled wrapper, XML projects and policy interface metadata.</summary>
+    public ShieldArtifact GenerateShield(ShieldGenerationOptions? options = null) =>
+        new ShieldGenerator(this, options ?? new()).Generate();
+
+    /// <summary>Returns the supervisory FUNCTION_BLOCK followed by its wrapper PROGRAM.</summary>
+    public string ToShieldStructuredText(ShieldGenerationOptions? options = null) =>
+        new ShieldGenerator(this, options ?? new()).StructuredText;
+
+    /// <summary>Returns both shield POUs in a portable PLCopen TC6 2.01 project.</summary>
+    public string ToShieldPlcOpenXml(ShieldGenerationOptions? options = null, XmlExportOptions? xmlOptions = null) =>
+        new ShieldGenerator(this, options ?? new()).GenerateXml(XmlProfile.PortableTc6, xmlOptions);
+
+    /// <summary>Returns a CODESYS V3.5 project with MainTask calling the shield wrapper.</summary>
+    public string ToShieldCodesysXml(ShieldGenerationOptions? options = null, XmlExportOptions? xmlOptions = null) =>
+        new ShieldGenerator(this, options ?? new()).GenerateXml(XmlProfile.CodesysV35Sp21, xmlOptions);
 
     // =========================================================================
     // (1) Ladder Diagram (LD) — Portable PLCopen TC6 2.01 & CODESYS V3.5 SP21
