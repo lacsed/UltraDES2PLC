@@ -27,7 +27,7 @@ Escolha do fallback (`ShieldFallbackSelection`):
 - `RoundRobin`: a busca começa no controlável seguinte ao último liberado pelo escudo.
 - `FixedPriority`: sempre o primeiro habilitado na ordem de fallback (menor índice, salvo `FallbackPriority`).
 
-O padrão é aging, e não round-robin, porque no cluster tool n=2 o round-robin também entra em livelock sob política adversarial (ver medições).
+O padrão é aging, e não round-robin, porque no cluster tool n=2 o round-robin também deixa de retornar ao estado marcado sob política adversarial (ver medições). Isso não significa que as peças deixem de ser concluídas.
 
 API pública em `PLCprogram`:
 
@@ -36,7 +36,7 @@ API pública em `PLCprogram`:
 
 `ShieldArtifact` traz o ST (bloco + PROGRAM wrapper), PLCopen XML, XML CODESYS, `Events`, `Observations` (variável, autômato, se é planta, rótulos e rótulo inicial), tamanhos e os nomes das portas: `RESET`, `proposal`, `active_ev`, `proposal_blocked`, `proposal_deferred`, `fallback_used`, `intervention_count` (DINT), `invalid_proposal`, `multiple_proposals`, `queue_overflow`, `fired_unc`, além de `enabled_*`, comandos `p_*` e observações `obs_*_state`.
 
-Estimativas de memória usam BOOL = 1, INT = 2 e DINT = 4 bytes. Memória de estado: um INT por autômato rastreado, um BOOL por estado local e a FIFO. Estrutura de decisão: no BDD direto, três tabelas INT incluindo terminais mais o vetor de bits; no explícito, uma referência por estado de desabilitação. As estimativas excluem alinhamento, código executável, E/S, temporários e overhead do FB.
+Estimativas de memória usam BOOL = 1, INT = 2 e DINT = 4 bytes. Memória de estado: um INT por autômato rastreado, um BOOL por estado local e a FIFO. Estrutura de decisão: no BDD direto, três tabelas INT incluindo terminais mais o vetor de bits; no explícito, uma referência por estado de desabilitação. As estimativas excluem alinhamento, código executável, E/S, temporários e overhead do FB. Também excluem o controle do fallback: no aging, `fb_clock`, `fb_best`, `fb_chosen` e um `fb_last_*` por controlável; no round-robin, o cursor e os temporários da busca. Somando as variáveis declaradas do FUNCTION_BLOCK, inclusive arranjos e excluindo as instâncias `R_TRIG`, o BDD direto ocupa 264 B no bloqueio e na prioridade fixa, 272 B no round-robin e 290 B no aging, na pequena fábrica; no cluster n=2, 619, 627 e 657 B; no n=3, 1654, 1662 e 1708 B; no n=4, 3721, 3729 e 3791 B; no n=5, 7336, 7344 e 7422 B; no FMS, 5378, 5386 e 5452 B. A coluna "Estado" das tabelas abaixo é só a estimativa parcial.
 
 ## Interface com o lado de RL
 
@@ -91,8 +91,11 @@ dotnet UltraDES2PLC.ShieldHarness/bin/Release/net8.0/UltraDES2PLC.ShieldHarness.
 - `SHIELD_LLM_DIR`: raiz de `runs_v1`; cada `iter_*.st` é executado como política (`c0..` = tupla, saída `req_event`).
 - `SHIELD_ENCODINGS`: filtra codificações, por exemplo `bdd-direto`.
 - `SHIELD_TRACE=<politica>`: grava `trace.txt`.
+- `SHIELD_SEED`: semente base do fluxo aleatório da planta e da política. O padrão é 20261225. A semente efetiva soma o comprimento e o primeiro caractere do nome da política e o modo de intervenção, mas não a escolha do fallback. Por isso fallback-lru, fallback-rr e fallback-fixo compartilham o mesmo fluxo para uma dada política, e o bloqueio usa outro fluxo.
 
-Ciclo concluído = retorno a um estado marcado do supervisor depois de ter saído do conjunto marcado. É a métrica de peças/ciclos concluídos usada abaixo.
+Duas propriedades são medidas separadamente. **Não bloqueio SCT** é o retorno ao estado marcado: de todo estado alcançável deve ser possível chegar a um marcado. **Produção em regime** é a saída contínua de peças, contada pelos eventos de saída: `b2` na pequena fábrica, `1|4` no cluster tool e `64` + `66` no FMS. Uma execução pode produzir peças sem voltar ao marcado.
+
+Ciclo concluído = retorno a um estado marcado do supervisor depois de ter saído do conjunto marcado. Nos seis modelos o único estado marcado é o inicial, em que todos os componentes estão no estado inicial. Portanto a métrica conta retornos ao estado ocioso, não peças concluídas. O harness grava `eventos.csv` com a contagem de cada evento disparado. No cluster tool, `1|4` é a transição do robô 1 do estado 2 de volta ao estado 0, e ela ocorre muitas vezes sem que o supervisor volte à marcação. No FMS, os eventos que entram na marcação são `64` e `66`, e eles também ocorrem fora desse retorno.
 
 Políticas do harness: `adversarial` (propõe sobretudo evento desabilitado, com alguns índices inválidos e esperas), `aleatoria`, `sempre-invalida` (o fallback decide em todo scan em que não há não controlável) e as duas políticas exportadas.
 
@@ -143,9 +146,9 @@ Ciclos concluídos:
 | fms | sempre-invalida | 909 | 0 | 0 | 0 |
 | fms | aleatoria | 5 | 3 | 0 | 0 |
 
-Com política adversarial, o fallback por aging (padrão) não entra em livelock e a prioridade fixa entra, no cluster tool n=2 a n=5 e no FMS. O round-robin também fica em 0 ciclos nesses casos sob política adversarial e sob proposta sempre inválida: justiça por rodízio não basta aqui. Com política aleatória o aging conclui poucos ciclos ou nenhum em n=3, n=4 e n=5; a aleatória às vezes propõe um evento habilitado que desfaz o avanço, e o fallback só age quando a proposta é rejeitada.
+Com política adversarial e com proposta sempre inválida, só o aging volta ao estado marcado no cluster tool n=2 a n=5 e no FMS; round-robin, prioridade fixa e bloqueio ficam em 0 ciclos. Isso mede retorno à marcação, não produção. A contagem de eventos muda a leitura. No cluster tool n=2 e n=3, e na seed 1 de n=4 e n=5, round-robin e prioridade fixa disparam `1|4` praticamente tantas vezes quanto o aging, então as peças continuam saindo e o que falta é o retorno ao estado ocioso. No FMS a diferença é de produto: no aging adversarial, `64` ocorre 435 vezes e `66` ocorre 434; no round-robin adversarial, `64` ocorre 1009 vezes e `66` não ocorre; na prioridade fixa adversarial, `64` ocorre 1007 vezes e `66` não ocorre. Round-robin e prioridade fixa mantêm um tipo de peça e deixam de concluir o outro, sem voltar à marcação. O bloqueio adversarial fica parado no estado inicial, com 0 ocorrências desses eventos. Com política aleatória o aging conclui poucos ciclos ou nenhum em n=3, n=4 e n=5; a aleatória às vezes propõe um evento habilitado que desfaz o avanço, e o fallback só age quando a proposta é rejeitada.
 
-As políticas exportadas (`prioridade_fixa` e `gulosa_max_paralelo`) têm 0 intervenções e 0 ciclos no cluster tool e no FMS. Elas propõem eventos habilitados, então o escudo as aceita e o fallback não decide. O escudo garante segurança, não vivacidade, quando a própria política propõe um evento habilitado que leva ao livelock.
+As políticas exportadas (`prioridade_fixa` e `gulosa_max_paralelo`) têm 0 intervenções e 0 retornos ao marcado no cluster tool e no FMS. Elas propõem eventos habilitados, então o escudo as aceita e o fallback não decide. Isso não é parada de produção: no n=2, as duas exportadas disparam `1|4` 1428 vezes; no n=3, 908; no n=4, 665; no n=5, 524; no FMS, `64` ocorre 1051 vezes e `66` não ocorre. O escudo garante segurança. Não garante não bloqueio SCT quando a própria política propõe um evento habilitado que mantém um ciclo produtivo fora da marcação.
 
 Taxa de planta 0,35, cluster tool n=2, 20000 scans, BDD direto:
 
@@ -165,7 +168,7 @@ BDD direto, fallback-lru, 20000 scans, taxa 1,0, salvo a pequena fábrica (3000 
 |---|---:|---:|---:|---:|---:|
 | pequena_fabrica | 14530 | 56 | 150 | 22 | 18,7 |
 | cluster_tool_n2 | 26347 | 72 | 462 | 73 | 59,3 |
-| cluster_tool_n3 | 47356 | 92 | 1441 | — | 219,2 |
+| cluster_tool_n3 | 47356 | 92 | 1441 | 235 | 219,2 |
 | cluster_tool_n4 | 79109 | 112 | 3452 | 569 | 316,1 |
 | cluster_tool_n5 | 127483 | 132 | 7011 | 1161 | 392,4 |
 | fms | 99470 | 116 | 5101 | 844 | 277,5 |
@@ -185,18 +188,101 @@ Arquivos em `/workspace/rl-seds/topico2/llm_loop/runs_v1/`. Cada ST é um FB de 
 | Arquivo | matiec | Propostas bloqueadas pelo escudo | Intervenções | Ciclos concluídos | Leitura |
 |---|---|---:|---:|---:|---|
 | pequena_fabrica/iter_0.st | ok | 0 | 0 | 3977 | passa e conclui ciclos |
-| cluster_tool_n2/iter_0.st | ok | 0 | 0 | 0 | seguro, livelock |
+| cluster_tool_n2/iter_0.st | ok | 0 | 0 | 0 | seguro, sem retorno à marcação; 1\|4 = 1428 |
 | cluster_tool_n2/iter_1.st | ok | 0 | 0 | 1428 | passa e conclui ciclos |
-| cluster_tool_n2/iter_2.st | ok | 0 | 0 | 0 | seguro, livelock |
+| cluster_tool_n2/iter_2.st | ok | 0 | 0 | 0 | seguro, sem retorno à marcação; 1\|4 = 1428 |
 | cluster_tool_n2/iter_3.st | ok | 0 | 0 | 1428 | passa e conclui ciclos |
-| cluster_tool_n3/iter_0.st | ok | 0 | 0 | 0 | seguro, sem retorno à marcação |
-| cluster_tool_n3/iter_1.st | ok | 0 | 0 | 0 | seguro, sem retorno à marcação |
-| cluster_tool_n3/iter_2.st | ok | 0 | 0 | 0 | seguro, sem retorno à marcação |
-| cluster_tool_n3/iter_3.st | ok | 0 | 0 | 0 | seguro, sem retorno à marcação |
+| cluster_tool_n3/iter_0.st | ok | 0 | 0 | 0 | seguro, sem retorno à marcação; 1\|4 = 908 |
+| cluster_tool_n3/iter_1.st | ok | 0 | 0 | 0 | seguro, sem retorno à marcação; 1\|4 = 908 |
+| cluster_tool_n3/iter_2.st | ok | 0 | 0 | 0 | seguro, sem retorno à marcação; 1\|4 = 908 |
+| cluster_tool_n3/iter_3.st | ok | 0 | 0 | 0 | seguro, sem retorno à marcação; 1\|4 = 908 |
 
 Nenhum ST do LLM violou o supervisor: nenhuma proposta foi bloqueada e nenhuma ação proibida passou, nas três codificações e nos quatro modos. Como as propostas eram habilitadas, o fallback não interveio, e o resultado de vivacidade é o da própria política.
 
 No relatório do próprio laço, n=2 iter_1 e iter_3 e n=3 iter_2 estão com `liveness_ok` verdadeiro, e n=2 iter_0 e iter_2 e n=3 iter_0, iter_1 e iter_3 com livelock. Para n=2 isso coincide com os ciclos medidos aqui. Para n=3 iter_2, o laço marca vivacidade estrutural, mas a simulação de scan dele registra `marked_visits` = 1, e o nosso harness também mediu 0 ciclos em 20000 scans. Ou seja, a ausência de estados bloqueantes não se traduziu em retorno à marcação nesta execução de scan.
+
+### Acoplamento do ST do LLM
+
+O acoplamento é justo quanto à interface: `c0..` seguem a ordem dos componentes do JSON, convertida pelos rótulos das observações do escudo, e `req_event` usa a mesma numeração 1-based dos controláveis declarada nos comentários dos ST. A proposta 0 é espera e não aciona o fallback. Diferenças de contagem em relação ao verificador do laço vêm do modelo de planta, não de um mapeamento trocado. O verificador v2 avança um evento por passo; o harness apresenta sensores por borda e pode adiar a proposta quando ocorre um não controlável.
+
+### runs_v2
+
+Três ST em `/workspace/rl-seds/topico2/llm_loop/runs_v2/`, 20000 scans, taxa de planta 1,0, BDD direto. Os três compilaram no `matiec` com código 0. Nenhuma proposta foi bloqueada e nenhuma ação proibida passou, nos quatro modos.
+
+| Arquivo | Retornos ao marcado (harness) | Peças concluídas (harness) | Ciclos do verificador v2 | Peças do verificador v2 |
+|---|---:|---:|---:|---:|
+| pequena_fabrica/iter_0.st | 5345 | `b2` = 1360 | 5333 | `b2` = 1333 |
+| cluster_tool_n2/iter_0.st | 1428 | `1\|4` = 1428 | 1428 | `1\|4` = 1428 |
+| cluster_tool_n3/iter_0.st | 909 | `1\|4` = 909 | 909 | `1\|4` = 909 |
+
+No cluster, as duas métricas coincidem e batem com o verificador. Na pequena fábrica, retorno ao marcado e `b2` são contagens diferentes, e a diferença 5345 contra 5333 é compatível com a semântica de scan.
+
+### Política Q protegida
+
+As árvores da Q treinada com escudo estão em `rl_metrics_v2.json`. Foram convertidas em tabelas e executadas no harness, 20000 scans, taxa 1,0, cinco seeds de treino, cluster n=2 e n=3.
+
+Em todas as seeds e nos quatro modos, intervenções = 0, propostas bloqueadas = 0, ações proibidas = 0 e retornos ao marcado = 0. As peças concluídas continuam: `1\|4` = 1428 no n=2 e 908 no n=3. O fallback aging não altera esse resultado, porque só substitui proposta rejeitada, e a Q protegida propõe evento habilitado. O sistema fica num ciclo produtivo que não revisita a marcação.
+
+Um modo opcional de justiça forçada, ou um limite de repetição, poderia substituir uma proposta habilitada quando a marcação não é revisitada por muitos scans. Ele preservaria a segurança se a substituição continuar habilitada, mas deixaria de respeitar a política e não garante retorno à marcação sem uma condição de vivacidade. Não foi implementado. O escudo garante segurança. Não garante retorno ao marcado.
+
+### Várias seeds no cluster tool n=2
+
+BDD direto, 20000 scans, taxa 1,0, seeds 1 a 10. Média ± desvio amostral.
+
+| Modo | Política | Retornos ao marcado | Peças `1\|4` |
+|---|---|---:|---:|
+| fallback-lru | adversarial | 1368,6 ± 1,6 | 1368,6 ± 1,6 |
+| fallback-rr | adversarial | 0 ± 0 | 1368,2 ± 1,5 |
+| fallback-fixo | adversarial | 0 ± 0 | 1368,2 ± 1,5 |
+| bloqueio | adversarial | 0 ± 0 | 0 ± 0 |
+| fallback-lru | sempre-invalida | 1428 ± 0 | 1428 ± 0 |
+| fallback-rr | sempre-invalida | 0 ± 0 | 1428 ± 0 |
+| fallback-fixo | sempre-invalida | 0 ± 0 | 1428 ± 0 |
+| fallback-lru | aleatoria | 19,9 ± 8,3 | 1310,5 ± 1,8 |
+| fallback-rr | aleatoria | 17,8 ± 4,0 | 1310,5 ± 1,8 |
+| fallback-fixo | aleatoria | 0,2 ± 0,4 | 1310,5 ± 1,8 |
+
+Ações proibidas = 0 e divergências do oráculo = 0 em todas essas execuções. A separação entre critérios aparece nos retornos ao marcado, não nas peças. A política adversarial é uma comparação pareada entre fallback-lru, fallback-rr e fallback-fixo, porque a escolha do fallback não entra na semente. Ela não é pareada com o bloqueio, que usa outro fluxo. Como a proposta adversarial depende do conjunto desabilitado, as trajetórias divergem depois que os critérios escolhem eventos diferentes. A proposta sempre inválida é a comparação mais limpa do fallback, porque o fallback decide em todo scan de decisão. Não há vazamento que dê ao aging mais peças por causa da contagem de ciclos: no n=2, as peças dos três fallbacks coincidem, e o aging só se distingue por voltar ao marcado.
+
+### Várias seeds no cluster tool n=3 e no FMS
+
+BDD direto, 20000 scans, taxa 1,0, seeds 1 a 5. Média ± desvio amostral. n=4 e n=5 foram medidos só na seed 1 desta revisão, além da seed padrão já publicada.
+
+| Modelo | Modo | Política | Retornos ao marcado | Peças |
+|---|---|---|---:|---:|
+| n=3 | fallback-lru | adversarial | 871,2 ± 1,1 | `1\|4` = 871,2 ± 1,1 |
+| n=3 | fallback-rr | adversarial | 0 ± 0 | `1\|4` = 870,2 ± 1,1 |
+| n=3 | fallback-fixo | adversarial | 0 ± 0 | `1\|4` = 870,4 ± 1,1 |
+| n=3 | fallback-lru | sempre-invalida | 909 ± 0 | `1\|4` = 909 ± 0 |
+| n=3 | fallback-rr | sempre-invalida | 0 ± 0 | `1\|4` = 908 ± 0 |
+| n=3 | fallback-fixo | sempre-invalida | 0 ± 0 | `1\|4` = 908 ± 0 |
+| FMS | fallback-lru | adversarial | 869,4 ± 1,3 | 869,4 ± 1,3 (`64` 434,8; `66` 434,6) |
+| FMS | fallback-rr | adversarial | 0 ± 0 | 1006,4 ± 2,1 (`64` 1006,4; `66` 0) |
+| FMS | fallback-fixo | adversarial | 0 ± 0 | 1005,4 ± 2,2 (`64` 1005,4; `66` 0) |
+| FMS | fallback-lru | sempre-invalida | 909 ± 0 | 909 ± 0 (`64` 455; `66` 454) |
+| FMS | fallback-rr | sempre-invalida | 0 ± 0 | 1052 ± 0 (`64` 1052; `66` 0) |
+| FMS | fallback-fixo | sempre-invalida | 0 ± 0 | 1051 ± 0 (`64` 1051; `66` 0) |
+
+No n=3, como no n=2, os três fallbacks produzem praticamente o mesmo número de peças. No FMS, round-robin e prioridade fixa produzem mais peças no total, mas só do tipo `64`. O aging produz menos peças no total e conclui os dois tipos.
+
+### Comparação com a v3 do lado de RL
+
+A v3 conta peças pelos mesmos eventos de saída: `b2`, `1|4` e `64` + `66`. Os números só são comparáveis quando a política e o modelo de scan também coincidem.
+
+| Caso | Harness, retornos ao marcado | Harness, peças | v3, retornos | v3, peças |
+|---|---:|---:|---:|---:|
+| n2 v1 iter_0 e iter_2 | 0 | `1\|4` = 1428 | 0 | 1428 |
+| n3 v1 iter_0..3 | 0 | `1\|4` = 908 | 0 | 908 |
+| n2 v2 iter_0 | 1428 | `1\|4` = 1428 | 1428 | 1428 |
+| n3 v2 iter_0 | 909 | `1\|4` = 909 | 909 | 909 |
+| pequena fábrica v2 iter_0 | 5345 | `b2` = 1360 | 5335,6 | 1319,2 |
+| prioridade fixa exportada, n4 / n5 / FMS | 0 | 665 / 524 / 1051 | 0 | 665 / 524 / 1051 |
+
+Nos ST determinísticos do cluster e nas políticas exportadas, as peças coincidem. Na pequena fábrica v2, o harness conta 5345 retornos e 1360 peças `b2`, contra 5335,6 e 1319,2 na v3. A diferença é pequena e vem do escalonamento dos não controláveis, não da definição de peça.
+
+A Q protegida, no harness de scan com taxa 1,0, tem 0 retornos ao marcado e `1\|4` = 1428 no n=2 e 908 no n=3, nas cinco seeds de treino e nos quatro modos, com 0 intervenções. Na avaliação por eventos da v3, as peças são 1400 e 800. No `scan_check` da v3, com taxa de sensor 0,35, são 703,6 e 390,0. A propriedade qualitativa é a mesma: produção sem retorno ao marcado, e o aging não intervém porque a proposta é habilitada.
+
+No estresse da v3, ε = 0,2, as peças de aging contra prioridade fixa são 412,4 contra 385,0 no n=4, 293,2 contra 238,6 no n=5, e 684,0 contra 771,2 no FMS. No nosso harness, sob política adversarial e taxa 1,0, as peças do cluster ficam praticamente empatadas: n=4, aging 638 e fixo 637; n=5, aging 504 e fixo 503. No FMS adversarial, o fixo produz mais peças no total, 1007 contra 869, mas só `64`; o aging produz 435 de `64` e 434 de `66`. A vantagem do aging em retornos ao marcado não é uma vantagem de produção no cluster sob essa política adversarial. No FMS, o aging é o que conclui os dois tipos de peça.
 
 ## Referências
 
@@ -245,4 +331,4 @@ Roteiro:
 
 - Modelos de CLP físico da bancada, a confirmar com Lucas.
 - Simulação da codificação explícita de n=4, n=5 e FMS, grande demais para o tempo disponível.
-- Vivacidade quando a política propõe evento habilitado: o escudo não corrige livelock de proposta aceita. Isso ficou visível nas políticas exportadas e nos ST do LLM que reproduzem a prioridade fixa.
+- Não bloqueio SCT quando a política propõe evento habilitado: o escudo não força o retorno ao marcado. Isso ficou visível nas políticas exportadas, na Q protegida e nos ST do LLM que reproduzem a prioridade fixa. Essas execuções podem continuar produtivas. Um modo opcional de justiça forçada não foi implementado.

@@ -94,7 +94,7 @@ foreach (var modelName in modelNames)
                 policies.AddRange(llmFiles.Select(f => "llm:" + f));
             foreach (var pol in policies)
             {
-                var runner = new ScanRunner(bench, art, plants, specs, events, encName, mode, sel, pol, scans, seed: 20261225);
+                var runner = new ScanRunner(bench, art, plants, specs, events, encName, mode, sel, pol, scans, seed: HarnessConfig.Seed);
                 var r = runner.Run();
                 r.GenerationMs = genMs;
                 r.Model = modelName;
@@ -111,6 +111,12 @@ csv.AppendLine("modelo,codificacao,modo,politica,scans,ciclos_concluidos,visitas
 foreach (var r in results) csv.AppendLine(r.Csv());
 File.WriteAllText(Path.Combine(outDir, "resultados.csv"), csv.ToString());
 File.WriteAllText(Path.Combine(outDir, "resultados.json"), JsonSerializer.Serialize(results, new JsonSerializerOptions { WriteIndented = true }));
+var eventCsv = new StringBuilder();
+eventCsv.AppendLine("modelo,codificacao,modo,politica,evento,controlavel,ocorrencias");
+foreach (var r in results)
+    foreach (var (name, controllable, count) in r.EventCounts)
+        eventCsv.AppendLine(string.Join(",", new[] { r.Model, r.Encoding, r.Mode, r.Policy, name, controllable ? "1" : "0", count.ToString(CultureInfo.InvariantCulture) }));
+File.WriteAllText(Path.Combine(outDir, "eventos.csv"), eventCsv.ToString());
 foreach (var s in summaries) Console.WriteLine(s);
 if (HarnessConfig.Trace is not null) File.WriteAllLines(Path.Combine(outDir, "trace.txt"), HarnessConfig.TraceLines);
 Console.WriteLine("Resultados em " + outDir);
@@ -149,6 +155,7 @@ internal sealed class RunResult
     public double MedianScanUs { get; set; }
     public double P99ScanUs { get; set; }
     public double GenerationMs { get; set; }
+    public List<(string Name, bool Controllable, int Count)> EventCounts { get; set; } = [];
 
     public string Line() =>
         $"{Model,-16} {Encoding,-24} {Mode,-14} {Policy,-32} scans={Scans} prop={Proposals} bloq={Blocked} fb={FallbackUsed} adiada={Deferred} interv={Interventions} nc={UncontrollableFired} ciclos={CompletedCycles} PROIBIDAS={ForbiddenActions} diverg={OracleDivergences} maskdiv={MaskDivergences} st={StBytes}B estado={StateMemoryBytes}B decisao={DecisionBytes}B media={MeanScanUs:F2}us";
@@ -265,6 +272,7 @@ internal sealed class ScanRunner
         sim.ExecuteScan();
         sim.SetBool(_art.ResetVariable, false);
 
+        var eventCounts = new Dictionary<string, int>();
         var times = new double[_scans];
         var freq = Stopwatch.Frequency;
         for (var scan = 0; scan < _scans; scan++)
@@ -369,6 +377,7 @@ internal sealed class ScanRunner
             if (active != 0)
             {
                 var ev = byId[active];
+                eventCounts[ev.Name] = eventCounts.GetValueOrDefault(ev.Name) + 1;
                 if (ev.IsControllable)
                 {
                     if (!enabledBefore[ev.Name]) r.ForbiddenActions++;
@@ -422,6 +431,7 @@ internal sealed class ScanRunner
                 if (sim.GetBool(c.EnabledVariable!) != oracle.IsControllableEnabled(c.Name)) { r.MaskDivergences++; break; }
         }
 
+        r.EventCounts = _art.Events.Select(e => (e.Name, e.IsControllable, eventCounts.GetValueOrDefault(e.Name))).ToList();
         r.Scans = _scans;
         r.Interventions = sim.GetInt(_art.InterventionCountVariable);
         r.VisitedSupervisorStates = visited.Count;
@@ -447,6 +457,10 @@ internal static class FallbackNames
 internal static class HarnessConfig
 {
     public static double PlantRate = 0.35;
+    // SHIELD_SEED: base seed of the plant/policy random stream. Default 20261225.
+    public static int Seed = Environment.GetEnvironmentVariable("SHIELD_SEED") is string seedText && seedText.Length > 0
+        ? int.Parse(seedText, CultureInfo.InvariantCulture)
+        : 20261225;
     // SHIELD_LLM_DIR: root of LLM-loop runs; each <model>/.../iter_*.st is replayed as a policy.
     public static Dictionary<string, List<string>> LlmFiles = LoadLlm();
     private static Dictionary<string, List<string>> LoadLlm()
