@@ -284,6 +284,292 @@ A Q protegida, no harness de scan com taxa 1,0, tem 0 retornos ao marcado e `1\|
 
 No estresse da v3, ε = 0,2, as peças de aging contra prioridade fixa são 412,4 contra 385,0 no n=4, 293,2 contra 238,6 no n=5, e 684,0 contra 771,2 no FMS. No nosso harness, sob política adversarial e taxa 1,0, as peças do cluster ficam praticamente empatadas: n=4, aging 638 e fixo 637; n=5, aging 504 e fixo 503. No FMS adversarial, o fixo produz mais peças no total, 1007 contra 869, mas só `64`; o aging produz 435 de `64` e 434 de `66`. A vantagem do aging em retornos ao marcado não é uma vantagem de produção no cluster sob essa política adversarial. No FMS, o aging é o que conclui os dois tipos de peça.
 
+## Não bloqueio SCT: dreno por prazo
+
+O escudo de segurança não garante o retorno ao estado marcado. Uma política protegida pode propor sempre eventos habilitados que mantêm o sistema produzindo peças sem nunca voltar ao marcado. O modo `ShieldNonblockingMode.DeadlineDrain` acrescenta um **dreno por prazo**, conforme a especificação do lado de RL (`naobloqueio/spec_escudo_st.md`). Ele é desligado por padrão (`ShieldNonblockingMode.None`), e nesse caso o ST gerado é idêntico ao do commit `46f5848`.
+
+### Design
+
+- Opções: `NonblockingMode = DeadlineDrain` e `DrainDeadlineScans = K` (1 a 32767, padrão 50).
+- Análise offline em C# (`ShieldDrainAnalysis`): monta o grafo alcançável do laço fechado (supervisores e plantas rastreados), calcula a distância ao marcado, a ação de dreno por distância e o atrator ao marcado num jogo contra os não controláveis, com um rank.
+- Ação de dreno por estado: um controlável habilitado que reduz a distância; senão, esperar se algum não controlável reduz a distância; senão, um controlável que não aumenta a distância, ou esperar. `0` = esperar; `i >= 1` = i-ésimo controlável na ordem de `ActionIndex`.
+- Por scan: no início, `dr_mode := (dr_prazo >= K) AND NOT marcado`, avaliado no estado do início do scan. Se um não controlável elegível ocorre, ele tem prioridade. Senão, em modo dreno, a ação de dreno substitui a proposta e o fallback; se for esperar, nenhum controlável é liberado. Fora do modo dreno, o escudo age como antes. No fim do scan, `dr_prazo` volta a 0 se o estado é marcado; senão cresce até saturar em K. O prazo conta scans completos fora do marcado, inclusive os ociosos.
+- Codificação da ação de dreno: no explícito monolítico, grupos de flags de estado do supervisor (só quando o estado do supervisor identifica o estado do laço fechado); nos demais casos explícitos, conjunção das flags de estado de todos os autômatos rastreados; no BDD direto, um diagrama de decisão multivalorado reduzido (`dr_comp`, `dr_off`, `dr_child`, todos INT), percorrido por um `WHILE`.
+- `dr_mode` é saída do FB. `ShieldArtifact` expõe `DrainStateCount`, `DrainMarkedCount`, `DrainAttractorCount`, `DrainMaxRank` e `DrainTable`.
+- Se o atrator não cobre todos os estados alcançáveis, ou se algum evento possível durante o dreno não reduz o rank, a geração lança `InvalidOperationException` e nenhum escudo com dreno é gerado. Nos seis modelos o atrator cobre 100% dos estados: 12, 45, 419, 4184, 42964 e 45504 (pequena fábrica, n2 a n5, FMS), com rank máximo 6, 21, 52, 94, 151 e 67.
+
+### Hipóteses da garantia
+
+A revisão independente com o Codex confirmou a descida de rank nos seis modelos e apontou as hipóteses:
+
+1. **Progresso de eventos.** Uma espera por não controlável termina quando o evento ocorre. Não é preciso justiça forte entre rótulos não controláveis nestes modelos, porque todo não controlável possível durante o dreno reduz o rank. Com sensores em pulsos de probabilidade positiva, o retorno é quase certo, mas não há prazo determinístico em scans. Sob progresso de eventos, o retorno ocorre em no máximo K + H eventos, com H o rank máximo.
+2. **Saída do marcado.** O dreno só age fora do marcado. Se o sistema fica parado no marcado, por exemplo no modo bloqueio com política adversarial ou sempre inválida, que nunca sai do estado inicial, não há retorno porque não houve saída. Nas 6600 execuções da varredura, as únicas execuções com dreno e zero retornos (288) são desse tipo: modo bloqueio, políticas adversarial ou sempre inválida, um único estado visitado.
+3. **Certificado por supervisor.** Para um supervisor novo é preciso recalcular o atrator e a descida de rank. Se o atrator não cobrir tudo, a geração é recusada.
+4. **Sincronização planta/ST** e ausência de RESET permanente.
+
+Correções feitas após a revisão: a busca do grafo passou a identificar estados pela tupla de índices locais (a chave textual podia fundir componentes homônimos, e o estado inicial era inserido duas vezes); a consulta por flags do supervisor e a marcação do supervisor só são usadas quando o estado do supervisor identifica o estado do laço fechado (um supervisor reduzido único podia receber a ação errada); `dr_comp` passou de BYTE para INT, porque o matiec rejeita `CASE` sobre BYTE; a contagem de bytes extras passou a considerar só declarações.
+
+Limites conhecidos, não corrigidos: no explícito monolítico, o índice de estado é INT de 16 bits, e n5 (42964 estados) e FMS (45504) passam de 32767; isso é anterior ao dreno e não afeta o BDD direto usado na varredura. A coluna `intervencoes` conta só rejeições por segurança, não as substituições feitas pelo dreno. `geracao_ms` acumula o tempo desde o início do processo. A FIFO do ST descarta uma entrada obsoleta por scan, enquanto o protótipo Python procura a próxima elegível.
+
+### Resultados
+
+Varredura de 20000 scans, K em {0 (desligado), 10, 50, 200, 500}, seeds 1 a 5 (n4 e n5: seeds 1 a 3), taxa de planta 0,35. Média ± desvio padrão amostral entre seeds. Peças = eventos de saída (`b2`; `1|4`; `64` e `66` separados no FMS). Retornos = `ciclos_concluidos`, isto é, reentradas no marcado. Perda (%) = 100 × (peças com K=0 − peças com K) / peças com K=0, por seed, depois promediada; negativa é ganho. As codificações explícita monolítica e BDD direto deram peças e retornos idênticos em todas as 440 comparações da pequena fábrica e do n2. Nenhuma ação proibida e nenhuma divergência do oráculo ou da máscara nas 6600 execuções.
+
+Resumo do modo padrão (fallback aging, BDD direto):
+
+| Modelo | Política | Peças K=0 | Peças K=500 | Retornos K=0 | Retornos K=500 | Perda K=500 (%) |
+|---|---|---|---|---|---|---|
+| pequena_fabrica | adversarial | 813,4±11,2 | 813,4±11,2 | 2033,8±58,1 | 2033,8±58,1 | 0,0±0,0 |
+| cluster_tool_n2 | adversarial | 794,6±8,9 | 792,4±11,8 | 0,0±0,0 | 39,4±0,5 | 0,3±0,5 |
+| cluster_tool_n2 | Q protegida 0 | 740,6±3,8 | 741,6±3,8 | 0,0±0,0 | 37,8±0,4 | −0,1±0,0 |
+| cluster_tool_n2 | LLM runs_v2 | 739,6±7,1 | 739,6±7,1 | 739,6±7,1 | 739,6±7,1 | 0,0±0,0 |
+| cluster_tool_n3 | adversarial | 549,8±7,4 | 543,2±8,8 | 0,0±0,0 | 35,0±0,0 | 1,2±0,3 |
+| cluster_tool_n3 | Q protegida 0 | 477,0±3,2 | 482,2±3,5 | 0,0±0,0 | 35,0±0,0 | −1,1±0,2 |
+| cluster_tool_n3 | LLM runs_v2 | 470,4±4,5 | 470,4±4,5 | 470,4±4,5 | 470,4±4,5 | 0,0±0,0 |
+| cluster_tool_n4 | adversarial | 422,3±4,9 | 412,3±4,9 | 0,0±0,0 | 32,0±0,0 | 2,4±0,0 |
+| cluster_tool_n5 | adversarial | 341,3±3,5 | 333,7±3,8 | 0,0±0,0 | 30,0±0,0 | 2,2±0,3 |
+| fms | adversarial | 571,2±8,8 (64: 285,8±4,5; 66: 285,4±4,3) | 579,8±8,3 (64: 301,8±5,5; 66: 278,0±4,1) | 0,0±0,0 | 35,8±0,4 | −1,5±0,3 |
+| fms | exportada prioridade_fixa | 688,2±5,8 (64: 688,2±5,8; 66: 0,0±0,0) | 685,4±5,4 (64: 685,4±5,4; 66: 0,0±0,0) | 0,0±0,0 | 36,0±0,0 | 0,4±0,4 |
+
+Leitura: nos clusters e no FMS, sem dreno, as políticas adversarial, aleatória, exportadas e Q protegida produzem peças com zero retornos; com dreno há retornos para todo K de 10 a 500, e os retornos caem quando K cresce. O LLM runs_v2 já voltava ao marcado sozinho no n2 e no n3. A pequena fábrica já voltava ao marcado sem dreno. Com K=500, a perda de produção no modo padrão, considerando todas as políticas, ficou entre −1,7% (FMS, sempre inválida) e 2,5% (n5, sempre inválida). Com K=10 a perda chega a 19,4% (n5, sempre inválida). No FMS, a prioridade fixa e a gulosa exportadas produzem só o tipo 64, com ou sem dreno; o dreno traz o retorno ao marcado, mas não muda essa mistura.
+
+Bytes extras declarados no FB pelo dreno (BOOL=1, INT=2), recalculados com o contador corrigido:
+
+| Modelo | BDD direto | Explícito monolítico |
+|---|---:|---:|
+| pequena_fabrica | 54 | 7 |
+| cluster_tool_n2 | 128 | 7 |
+| cluster_tool_n3 | 962 | 7 |
+| cluster_tool_n4 | 5208 | 7 |
+| cluster_tool_n5 | 24206 | não medido |
+| fms | 15666 | não medido |
+
+Esses bytes não incluem a tabela de transição, que já existe no escudo. O protótipo Python informa T + estrutura da ação de dreno: 109, 358, 1244, 3960, 16199 e 8304 B. Os critérios são diferentes, então os valores não são comparáveis diretamente; no BDD direto, o diagrama gerado aqui é maior que a estrutura do Python no n4, n5 e FMS.
+
+Tempo médio de scan no host (simulador ST em C#, com execuções concorrentes na mesma máquina; serve só como ordem de grandeza). No modo padrão, K=0 → K=500: pequena fábrica 18,1 → 19,0 µs (adversarial); n2 44,8 → 45,4 µs; n3 127,1 → 102,6 µs; n4 203,9 → 209,3 µs; n5 353,3 → 483,5 µs; FMS 255,4 → 262,0 µs. O n3 com K=0 teve p99 de 602 µs, então essa diferença não deve ser lida como ganho do dreno.
+
+Compilação no matiec (`iec2c`): com o dreno ligado (K=500, fallback aging), código 0 para a pequena fábrica (explícito monolítico e BDD direto), n2 (explícito monolítico e BDD direto), n3, n4, n5 e FMS (BDD direto). Antes da troca de `dr_comp` para INT, o matiec rejeitava o BDD direto com "'CASE' quantity not an integer or enumerated".
+
+### Comparação com o protótipo Python
+
+O Python usa a Q protegida no n2 e no n3 e uma política exploratória ε=0,2 no n4, n5 e FMS, com outro modelo de sensores (sorteio por não controlável elegível). Os retornos com K=500 são próximos: n2 37,2 no Python contra 37,8 aqui (Q protegida 0); n3 35,4 contra 35,0; n4 33,0 contra 32,0 (adversarial); n5 31,0 contra 30,0; FMS 36,0 contra 35,8. As peças absolutas diferem (pequena fábrica 1446,6 no Python contra 763,6 aqui com Q protegida), o que é coerente com modelos de sensores e políticas diferentes. A perda com K=500 no Python ficou entre −2,2% e 5,5%; aqui, no modo padrão e em todas as políticas, entre −1,7% e 2,5%. A conclusão qualitativa é a mesma: o dreno recupera os retornos ao marcado em todos os modelos e K, sem violação de segurança.
+
+### Tabelas completas
+
+Média ± desvio padrão entre seeds. "NA" indica perda indefinida porque K=0 não produziu peças.
+
+#### Modo fallback-lru, BDD direto
+
+| Modelo | Política | n | Peças K=0 | Peças K=500 | Retornos K=0 | Retornos K=500 | Retornos K=10 / 50 / 200 | Perda K=10 / 50 / 200 / 500 (%) | Proibidas | Intervenções K=0 → K=500 | Scan médio K=0 → K=500 (µs) |
+|---|---|---:|---|---|---|---|---|---|---:|---|---|
+| pequena_fabrica | adversarial | 5 | 813.4±11.2 | 813.4±11.2 | 2033.8±58.1 | 2033.8±58.1 | 2374.6±29.8 / 2038.0±59.1 / 2033.8±58.1 | 3.0±1.2 / 0.1±0.2 / 0.0±0.0 / 0.0±0.0 | 0 | 13972.4±51.7 → 13972.4±51.7 | 18.1 → 19.0 |
+| pequena_fabrica | aleatoria | 5 | 779.6±37.5 | 779.6±37.5 | 1960.4±60.9 | 1960.4±60.9 | 2297.0±30.6 / 1968.0±57.2 / 1960.4±60.9 | 1.8±1.5 / 0.1±0.3 / 0.0±0.0 / 0.0±0.0 | 0 | 11147.2±51.6 → 11147.2±51.6 | 18.0 → 20.4 |
+| pequena_fabrica | exportada gulosa_max_paralelo | 5 | 825.8±17.0 | 825.8±17.0 | 1803.4±29.5 | 1803.4±29.5 | 2248.6±28.6 / 1810.8±30.2 / 1803.4±29.5 | 2.9±0.4 / 0.1±0.4 / 0.0±0.0 / 0.0±0.0 | 0 | 0.0±0.0 → 0.0±0.0 | 17.9 → 18.9 |
+| pequena_fabrica | exportada prioridade_fixa | 5 | 829.6±19.8 | 829.6±19.8 | 1802.2±36.9 | 1802.2±36.9 | 2258.0±25.8 / 1814.0±38.2 / 1802.2±36.9 | 2.0±1.4 / 0.2±0.2 / 0.0±0.0 / 0.0±0.0 | 0 | 0.0±0.0 → 0.0±0.0 | 18.1 → 18.7 |
+| pequena_fabrica | Q protegida 0 | 5 | 763.6±19.8 | 763.6±19.8 | 3083.0±21.9 | 3083.0±21.9 | 3083.0±21.9 / 3083.0±21.9 / 3083.0±21.9 | 0.0±0.0 / 0.0±0.0 / 0.0±0.0 / 0.0±0.0 | 0 | 0.0±0.0 → 0.0±0.0 | 17.9 → 18.5 |
+| pequena_fabrica | Q protegida 1 | 5 | 763.6±19.8 | 763.6±19.8 | 3083.0±21.9 | 3083.0±21.9 | 3083.0±21.9 / 3083.0±21.9 / 3083.0±21.9 | 0.0±0.0 / 0.0±0.0 / 0.0±0.0 / 0.0±0.0 | 0 | 0.0±0.0 → 0.0±0.0 | 17.9 → 19.7 |
+| pequena_fabrica | Q protegida 2 | 5 | 763.6±19.8 | 763.6±19.8 | 3083.0±21.9 | 3083.0±21.9 | 3083.0±21.9 / 3083.0±21.9 / 3083.0±21.9 | 0.0±0.0 / 0.0±0.0 / 0.0±0.0 / 0.0±0.0 | 0 | 0.0±0.0 → 0.0±0.0 | 18.2 → 18.9 |
+| pequena_fabrica | Q protegida 3 | 5 | 763.6±19.8 | 763.6±19.8 | 3083.0±21.9 | 3083.0±21.9 | 3083.0±21.9 / 3083.0±21.9 / 3083.0±21.9 | 0.0±0.0 / 0.0±0.0 / 0.0±0.0 / 0.0±0.0 | 0 | 0.0±0.0 → 0.0±0.0 | 17.8 → 19.3 |
+| pequena_fabrica | Q protegida 4 | 5 | 763.6±19.8 | 763.6±19.8 | 3083.0±21.9 | 3083.0±21.9 | 3083.0±21.9 / 3083.0±21.9 / 3083.0±21.9 | 0.0±0.0 / 0.0±0.0 / 0.0±0.0 / 0.0±0.0 | 0 | 0.0±0.0 → 0.0±0.0 | 18.4 → 19.0 |
+| pequena_fabrica | LLM runs_v2 | 5 | 774.6±15.2 | 774.6±15.2 | 3054.2±44.4 | 3054.2±44.4 | 3054.2±44.4 / 3054.2±44.4 / 3054.2±44.4 | 0.0±0.0 / 0.0±0.0 / 0.0±0.0 / 0.0±0.0 | 0 | 0.0±0.0 → 0.0±0.0 | 19.3 → 19.0 |
+| pequena_fabrica | sempre-invalida | 5 | 822.4±24.3 | 822.4±24.3 | 2028.6±31.4 | 2028.6±31.4 | 2381.2±22.1 / 2037.0±33.6 / 2028.6±31.4 | 2.4±1.7 / -0.0±0.1 / 0.0±0.0 / 0.0±0.0 | 0 | 15037.2±46.3 → 15037.2±46.3 | 19.0 → 20.0 |
+| cluster_tool_n2 | adversarial | 5 | 794.6±8.9 | 792.4±11.8 | 0.0±0.0 | 39.4±0.5 | 655.4±15.7 / 269.6±2.9 / 92.4±2.1 | 6.7±0.5 / 2.3±0.5 / 0.7±0.3 / 0.3±0.5 | 0 | 13275.2±75.5 → 12644.4±93.0 | 44.8 → 45.4 |
+| cluster_tool_n2 | aleatoria | 5 | 781.6±10.1 | 780.0±10.2 | 0.0±0.0 | 39.0±1.0 | 650.0±9.7 / 264.6±3.0 / 90.8±1.5 | 5.5±0.9 / 1.5±0.8 / 0.4±0.6 / 0.2±0.1 | 0 | 11331.6±57.8 → 10793.8±44.2 | 44.4 → 44.5 |
+| cluster_tool_n2 | exportada gulosa_max_paralelo | 5 | 798.8±6.6 | 795.0±5.6 | 0.0±0.0 | 37.0±0.0 | 559.0±5.6 / 256.6±2.1 / 86.8±0.4 | 5.8±0.4 / 2.8±0.4 / 0.7±0.5 / 0.5±0.2 | 0 | 0.0±0.0 → 0.0±0.0 | 42.6 → 47.1 |
+| cluster_tool_n2 | exportada prioridade_fixa | 5 | 796.6±6.2 | 792.8±6.2 | 0.0±0.0 | 37.4±0.5 | 563.8±10.9 / 256.6±1.9 / 87.4±0.5 | 5.6±0.2 / 2.6±0.2 / 1.0±0.3 / 0.5±0.3 | 0 | 0.0±0.0 → 0.0±0.0 | 42.9 → 44.9 |
+| cluster_tool_n2 | Q protegida 0 | 5 | 740.6±3.8 | 741.6±3.8 | 0.0±0.0 | 37.8±0.4 | 706.4±7.0 / 261.8±0.8 / 88.6±0.5 | -0.4±0.2 / -1.0±0.2 / -0.2±0.2 / -0.1±0.0 | 0 | 0.0±0.0 → 0.0±0.0 | 45.5 → 46.0 |
+| cluster_tool_n2 | Q protegida 1 | 5 | 757.4±5.8 | 757.4±5.7 | 0.0±0.0 | 37.2±0.4 | 631.8±14.5 / 256.6±2.1 / 87.8±0.4 | 0.7±0.4 / 0.2±0.3 / -0.0±0.2 / -0.0±0.2 | 0 | 0.0±0.0 → 0.0±0.0 | 45.7 → 45.3 |
+| cluster_tool_n2 | Q protegida 2 | 5 | 740.6±3.8 | 741.6±3.8 | 0.0±0.0 | 37.8±0.4 | 706.4±7.0 / 261.8±0.8 / 88.6±0.5 | -0.4±0.2 / -1.0±0.2 / -0.2±0.2 / -0.1±0.0 | 0 | 0.0±0.0 → 0.0±0.0 | 46.2 → 44.9 |
+| cluster_tool_n2 | Q protegida 3 | 5 | 740.6±3.8 | 741.6±3.8 | 0.0±0.0 | 37.8±0.4 | 706.4±7.0 / 261.8±0.8 / 88.6±0.5 | -0.4±0.2 / -1.0±0.2 / -0.2±0.2 / -0.1±0.0 | 0 | 0.0±0.0 → 0.0±0.0 | 46.0 → 46.2 |
+| cluster_tool_n2 | Q protegida 4 | 5 | 740.6±3.8 | 741.6±3.8 | 0.0±0.0 | 37.8±0.4 | 706.4±7.0 / 261.8±0.8 / 88.6±0.5 | -0.4±0.2 / -1.0±0.2 / -0.2±0.2 / -0.1±0.0 | 0 | 0.0±0.0 → 0.0±0.0 | 45.8 → 50.4 |
+| cluster_tool_n2 | LLM runs_v2 | 5 | 739.6±7.1 | 739.6±7.1 | 739.6±7.1 | 739.6±7.1 | 739.6±7.1 / 739.6±7.1 / 739.6±7.1 | 0.0±0.0 / 0.0±0.0 / 0.0±0.0 / 0.0±0.0 | 0 | 0.0±0.0 → 0.0±0.0 | 43.8 → 45.1 |
+| cluster_tool_n2 | sempre-invalida | 5 | 811.4±5.6 | 807.8±6.1 | 0.0±0.0 | 39.4±1.5 | 646.6±6.8 / 270.2±5.4 / 90.6±0.5 | 7.7±0.7 / 3.0±0.4 / 0.9±0.3 / 0.4±0.2 | 0 | 14314.0±37.8 → 13646.2±16.9 | 43.8 → 46.6 |
+| cluster_tool_n3 | adversarial | 5 | 549.8±7.4 | 543.2±8.8 | 0.0±0.0 | 35.0±0.0 | 423.0±5.2 / 180.8±0.8 / 76.0±0.7 | 13.5±0.6 / 5.6±0.7 / 2.3±0.4 / 1.2±0.3 | 0 | 12825.0±73.7 → 11504.4±104.4 | 127.1 → 102.6 |
+| cluster_tool_n3 | aleatoria | 5 | 543.6±5.5 | 540.8±4.5 | 0.0±0.0 | 35.0±0.0 | 419.2±6.2 / 179.0±2.9 / 76.4±0.5 | 12.3±0.6 / 4.5±0.6 / 1.5±0.3 / 0.5±0.4 | 0 | 11017.6±52.2 → 9852.8±149.3 | 98.3 → 104.7 |
+| cluster_tool_n3 | exportada gulosa_max_paralelo | 5 | 550.2±4.0 | 544.2±3.4 | 0.0±0.0 | 35.0±0.0 | 364.8±7.5 / 173.6±1.1 / 75.0±0.0 | 11.2±0.5 / 5.3±0.4 / 2.2±0.4 / 1.1±0.3 | 0 | 0.0±0.0 → 0.0±0.0 | 97.9 → 99.6 |
+| cluster_tool_n3 | exportada prioridade_fixa | 5 | 550.0±4.4 | 542.0±5.0 | 0.0±0.0 | 35.0±0.0 | 364.6±6.2 / 173.0±2.1 / 75.2±0.4 | 11.3±0.8 / 5.5±0.5 / 2.4±0.3 / 1.5±0.6 | 0 | 0.0±0.0 → 0.0±0.0 | 98.6 → 101.2 |
+| cluster_tool_n3 | Q protegida 0 | 5 | 477.0±3.2 | 482.2±3.5 | 0.0±0.0 | 35.0±0.0 | 360.0±6.3 / 168.4±0.9 / 74.6±0.5 | -2.6±0.4 / -5.3±0.3 / -2.4±0.2 / -1.1±0.2 | 0 | 0.0±0.0 → 0.0±0.0 | 100.3 → 103.5 |
+| cluster_tool_n3 | Q protegida 1 | 5 | 471.4±2.5 | 473.6±1.5 | 0.0±0.0 | 36.0±0.0 | 360.0±6.3 / 207.2±2.9 / 79.8±0.4 | -3.9±0.4 / -2.5±0.4 / -1.2±0.2 / -0.5±0.2 | 0 | 0.0±0.0 → 0.0±0.0 | 95.7 → 101.1 |
+| cluster_tool_n3 | Q protegida 2 | 5 | 470.6±2.4 | 474.8±2.5 | 0.0±0.0 | 35.0±0.0 | 360.0±6.3 / 166.6±1.1 / 74.8±0.4 | -4.0±0.4 / -5.2±0.4 / -2.0±0.3 / -0.9±0.2 | 0 | 0.0±0.0 → 0.0±0.0 | 101.2 → 105.9 |
+| cluster_tool_n3 | Q protegida 3 | 5 | 477.4±3.0 | 481.2±4.7 | 0.0±0.0 | 35.0±0.0 | 452.4±3.2 / 166.8±1.6 / 74.6±0.5 | 0.6±0.2 / -4.1±0.3 / -1.7±0.2 / -0.8±0.4 | 0 | 0.0±0.0 → 0.0±0.0 | 98.2 → 104.0 |
+| cluster_tool_n3 | Q protegida 4 | 5 | 486.4±3.0 | 488.6±4.5 | 0.0±0.0 | 35.0±0.0 | 359.6±5.3 / 166.2±1.3 / 74.6±0.5 | -0.6±0.6 / -2.3±0.7 / -1.0±0.4 / -0.5±0.4 | 0 | 0.0±0.0 → 0.0±0.0 | 97.7 → 103.5 |
+| cluster_tool_n3 | LLM runs_v2 | 5 | 470.4±4.5 | 470.4±4.5 | 470.4±4.5 | 470.4±4.5 | 470.4±4.5 / 470.4±4.5 / 470.4±4.5 | 0.0±0.0 / 0.0±0.0 / 0.0±0.0 / 0.0±0.0 | 0 | 0.0±0.0 → 0.0±0.0 | 97.7 → 95.2 |
+| cluster_tool_n3 | sempre-invalida | 5 | 559.4±5.7 | 554.2±4.0 | 0.0±0.0 | 35.0±0.0 | 416.2±2.9 / 180.4±2.5 / 76.0±0.7 | 14.2±0.7 / 5.9±0.5 / 2.2±0.6 / 0.9±0.5 | 0 | 13834.0±59.3 → 12313.4±51.9 | 100.5 → 100.8 |
+| cluster_tool_n4 | adversarial | 3 | 422.3±4.9 | 412.3±4.9 | 0.0±0.0 | 32.0±0.0 | 306.7±1.5 / 134.0±1.0 / 64.3±0.6 | 17.0±0.7 / 8.2±0.6 / 3.8±0.4 / 2.4±0.0 | 0 | 12542.3±79.1 → 10365.0±83.5 | 203.9 → 209.3 |
+| cluster_tool_n4 | aleatoria | 3 | 419.3±5.8 | 413.7±3.1 | 0.0±0.0 | 32.7±0.6 | 314.3±1.2 / 135.0±1.7 / 64.7±0.6 | 16.0±0.4 / 6.6±0.3 / 2.5±0.7 / 1.3±0.7 | 0 | 10837.3±83.6 → 9051.3±68.4 | 188.7 → 209.0 |
+| cluster_tool_n4 | exportada gulosa_max_paralelo | 3 | 423.3±3.2 | 417.0±1.7 | 0.0±0.0 | 32.0±0.0 | 268.0±2.0 / 113.3±1.2 / 63.3±0.6 | 14.2±0.6 / 6.1±0.6 / 3.5±0.6 / 1.5±0.6 | 0 | 0.0±0.0 → 0.0±0.0 | 186.9 → 209.7 |
+| cluster_tool_n4 | exportada prioridade_fixa | 3 | 420.0±3.6 | 412.7±4.0 | 0.0±0.0 | 32.0±0.0 | 271.3±8.1 / 112.7±1.5 / 63.7±0.6 | 14.6±0.2 / 6.6±0.4 / 3.1±0.2 / 1.7±0.6 | 0 | 0.0±0.0 → 0.0±0.0 | 187.8 → 207.6 |
+| cluster_tool_n4 | sempre-invalida | 3 | 429.7±2.5 | 422.0±4.0 | 0.0±0.0 | 32.3±0.6 | 301.0±1.0 / 133.3±3.2 / 64.3±0.6 | 17.8±0.5 / 8.2±0.3 / 3.5±0.4 / 1.8±0.4 | 0 | 13531.7±39.2 → 11207.7±45.5 | 189.2 → 214.7 |
+| cluster_tool_n5 | adversarial | 3 | 341.3±3.5 | 333.7±3.8 | 0.0±0.0 | 30.0±0.0 | 244.3±3.8 / 105.0±1.0 / 54.7±0.6 | 18.7±0.9 / 8.2±0.8 / 4.3±0.6 / 2.2±0.3 | 0 | 12402.0±66.5 → 9392.3±53.5 | 353.3 → 483.5 |
+| cluster_tool_n5 | aleatoria | 3 | 340.0±4.6 | 333.7±5.0 | 0.0±0.0 | 29.7±0.6 | 250.7±3.5 / 108.7±2.1 / 54.7±0.6 | 18.1±0.7 / 7.2±0.2 / 3.2±0.3 / 1.9±0.2 | 0 | 10780.7±81.5 → 8241.3±75.6 | 346.7 → 472.8 |
+| cluster_tool_n5 | exportada gulosa_max_paralelo | 3 | 343.7±1.2 | 335.7±1.5 | 0.0±0.0 | 29.0±0.0 | 214.3±2.1 / 90.7±1.2 / 53.3±0.6 | 15.9±0.4 / 6.2±0.3 / 4.3±0.4 / 2.3±0.3 | 0 | 0.0±0.0 → 0.0±0.0 | 347.9 → 474.6 |
+| cluster_tool_n5 | exportada prioridade_fixa | 3 | 341.3±3.1 | 333.7±4.0 | 0.0±0.0 | 29.3±0.6 | 216.3±4.5 / 91.0±1.0 / 53.0±0.0 | 16.7±0.5 / 7.2±0.7 / 4.6±0.6 / 2.2±0.5 | 0 | 0.0±0.0 → 0.0±0.0 | 349.3 → 480.9 |
+| cluster_tool_n5 | sempre-invalida | 3 | 346.7±4.0 | 338.0±3.5 | 0.0±0.0 | 29.3±0.6 | 239.7±5.1 / 105.7±1.2 / 54.7±0.6 | 19.4±0.5 / 8.5±0.8 / 4.2±0.8 / 2.5±0.4 | 0 | 13370.0±73.0 → 10133.3±93.5 | 351.6 → 469.1 |
+| fms | adversarial | 5 | 571.2±8.8 (64: 285.8±4.5; 66: 285.4±4.3) | 579.8±8.3 (64: 301.8±5.5; 66: 278.0±4.1) | 0.0±0.0 | 35.8±0.4 | 352.2±5.3 / 204.2±2.3 / 79.4±0.5 | -10.2±1.0 / -4.6±0.3 / -2.5±0.5 / -1.5±0.3 | 0 | 12872.0±74.3 → 11638.2±115.4 | 255.4 → 262.0 |
+| fms | aleatoria | 5 | 568.6±2.3 (64: 282.0±1.4; 66: 286.6±2.3) | 573.8±2.4 (64: 294.0±3.8; 66: 279.8±3.1) | 0.0±0.0 | 35.0±0.0 | 357.4±4.7 / 203.8±2.6 / 78.8±0.4 | -11.1±0.6 / -4.6±0.3 / -2.4±0.4 / -0.9±0.4 | 0 | 11018.2±74.5 → 9832.2±99.9 | 232.7 → 269.0 |
+| fms | exportada gulosa_max_paralelo | 5 | 692.0±6.7 (64: 692.0±6.7; 66: 0.0±0.0) | 688.0±6.5 (64: 688.0±6.5; 66: 0.0±0.0) | 0.0±0.0 | 35.8±0.4 | 340.8±1.6 / 203.6±0.9 / 79.6±0.5 | 5.1±0.5 / 3.4±0.6 / 1.3±0.5 / 0.6±0.4 | 0 | 0.0±0.0 → 0.0±0.0 | 226.9 → 274.4 |
+| fms | exportada prioridade_fixa | 5 | 688.2±5.8 (64: 688.2±5.8; 66: 0.0±0.0) | 685.4±5.4 (64: 685.4±5.4; 66: 0.0±0.0) | 0.0±0.0 | 36.0±0.0 | 340.8±1.3 / 202.4±1.5 / 79.8±0.8 | 4.9±0.5 / 2.9±0.3 / 0.8±0.2 / 0.4±0.4 | 0 | 0.0±0.0 → 0.0±0.0 | 224.8 → 270.7 |
+| fms | sempre-invalida | 5 | 581.4±4.0 (64: 290.8±1.9; 66: 290.6±2.1) | 591.2±3.1 (64: 307.6±1.5; 66: 283.6±2.4) | 0.0±0.0 | 36.0±0.0 | 346.0±2.9 / 206.0±0.7 / 79.4±0.5 | -8.9±1.2 / -4.4±0.9 / -2.4±0.9 / -1.7±0.7 | 0 | 13878.0±40.4 → 12534.4±73.1 | 236.5 → 283.6 |
+
+#### Modo fallback-rr, BDD direto
+
+| Modelo | Política | n | Peças K=0 | Peças K=500 | Retornos K=0 | Retornos K=500 | Retornos K=10 / 50 / 200 | Perda K=10 / 50 / 200 / 500 (%) | Proibidas | Intervenções K=0 → K=500 | Scan médio K=0 → K=500 (µs) |
+|---|---|---:|---|---|---|---|---|---|---:|---|---|
+| pequena_fabrica | adversarial | 5 | 810.0±11.1 | 810.0±11.1 | 2089.8±56.0 | 2089.8±56.0 | 2375.2±29.8 / 2092.2±56.3 / 2089.8±56.0 | 2.7±1.4 / 0.1±0.2 / 0.0±0.0 / 0.0±0.0 | 0 | 13978.8±46.3 → 13978.8±46.3 | 19.6 → 20.2 |
+| pequena_fabrica | aleatoria | 5 | 779.2±38.2 | 779.2±38.2 | 1990.6±62.0 | 1990.6±62.0 | 2297.2±30.2 / 1995.4±59.4 / 1990.6±62.0 | 1.8±1.7 / 0.2±0.2 / 0.0±0.0 / 0.0±0.0 | 0 | 11157.0±49.3 → 11157.0±49.3 | 18.9 → 19.4 |
+| pequena_fabrica | exportada gulosa_max_paralelo | 5 | 825.8±17.0 | 825.8±17.0 | 1803.4±29.5 | 1803.4±29.5 | 2248.6±28.6 / 1810.8±30.2 / 1803.4±29.5 | 2.9±0.4 / 0.1±0.4 / 0.0±0.0 / 0.0±0.0 | 0 | 0.0±0.0 → 0.0±0.0 | 18.2 → 18.4 |
+| pequena_fabrica | exportada prioridade_fixa | 5 | 829.6±19.8 | 829.6±19.8 | 1802.2±36.9 | 1802.2±36.9 | 2258.0±25.8 / 1814.0±38.2 / 1802.2±36.9 | 2.0±1.4 / 0.2±0.2 / 0.0±0.0 / 0.0±0.0 | 0 | 0.0±0.0 → 0.0±0.0 | 17.9 → 18.3 |
+| pequena_fabrica | Q protegida 0 | 5 | 763.6±19.8 | 763.6±19.8 | 3083.0±21.9 | 3083.0±21.9 | 3083.0±21.9 / 3083.0±21.9 / 3083.0±21.9 | 0.0±0.0 / 0.0±0.0 / 0.0±0.0 / 0.0±0.0 | 0 | 0.0±0.0 → 0.0±0.0 | 17.5 → 18.6 |
+| pequena_fabrica | Q protegida 1 | 5 | 763.6±19.8 | 763.6±19.8 | 3083.0±21.9 | 3083.0±21.9 | 3083.0±21.9 / 3083.0±21.9 / 3083.0±21.9 | 0.0±0.0 / 0.0±0.0 / 0.0±0.0 / 0.0±0.0 | 0 | 0.0±0.0 → 0.0±0.0 | 17.5 → 19.1 |
+| pequena_fabrica | Q protegida 2 | 5 | 763.6±19.8 | 763.6±19.8 | 3083.0±21.9 | 3083.0±21.9 | 3083.0±21.9 / 3083.0±21.9 / 3083.0±21.9 | 0.0±0.0 / 0.0±0.0 / 0.0±0.0 / 0.0±0.0 | 0 | 0.0±0.0 → 0.0±0.0 | 17.7 → 18.2 |
+| pequena_fabrica | Q protegida 3 | 5 | 763.6±19.8 | 763.6±19.8 | 3083.0±21.9 | 3083.0±21.9 | 3083.0±21.9 / 3083.0±21.9 / 3083.0±21.9 | 0.0±0.0 / 0.0±0.0 / 0.0±0.0 / 0.0±0.0 | 0 | 0.0±0.0 → 0.0±0.0 | 18.1 → 18.6 |
+| pequena_fabrica | Q protegida 4 | 5 | 763.6±19.8 | 763.6±19.8 | 3083.0±21.9 | 3083.0±21.9 | 3083.0±21.9 / 3083.0±21.9 / 3083.0±21.9 | 0.0±0.0 / 0.0±0.0 / 0.0±0.0 / 0.0±0.0 | 0 | 0.0±0.0 → 0.0±0.0 | 17.7 → 18.2 |
+| pequena_fabrica | LLM runs_v2 | 5 | 774.6±15.2 | 774.6±15.2 | 3054.2±44.4 | 3054.2±44.4 | 3054.2±44.4 / 3054.2±44.4 / 3054.2±44.4 | 0.0±0.0 / 0.0±0.0 / 0.0±0.0 / 0.0±0.0 | 0 | 0.0±0.0 → 0.0±0.0 | 18.1 → 18.7 |
+| pequena_fabrica | sempre-invalida | 5 | 820.0±23.2 | 820.0±23.2 | 2083.0±27.2 | 2083.0±27.2 | 2383.8±21.0 / 2086.0±27.0 / 2083.0±27.2 | 2.1±1.7 / -0.0±0.1 / 0.0±0.0 / 0.0±0.0 | 0 | 15048.8±46.4 → 15048.8±46.4 | 19.4 → 20.0 |
+| cluster_tool_n2 | adversarial | 5 | 795.0±9.4 | 790.4±8.6 | 0.0±0.0 | 37.6±0.5 | 655.4±15.7 / 262.0±1.2 / 88.2±0.4 | 6.7±0.4 / 2.5±0.5 / 0.9±0.3 / 0.6±0.1 | 0 | 13275.2±63.4 → 12667.8±38.9 | 46.5 → 46.8 |
+| cluster_tool_n2 | aleatoria | 5 | 783.2±8.9 | 781.2±8.9 | 0.4±0.9 | 37.8±0.4 | 650.0±9.7 / 261.0±2.7 / 88.2±1.1 | 5.7±0.7 / 2.0±0.4 / 0.7±0.4 / 0.3±0.2 | 0 | 11307.4±41.8 → 10780.0±68.4 | 47.2 → 45.3 |
+| cluster_tool_n2 | exportada gulosa_max_paralelo | 5 | 798.8±6.6 | 795.0±5.6 | 0.0±0.0 | 37.0±0.0 | 559.0±5.6 / 256.6±2.1 / 86.8±0.4 | 5.8±0.4 / 2.8±0.4 / 0.7±0.5 / 0.5±0.2 | 0 | 0.0±0.0 → 0.0±0.0 | 42.7 → 43.1 |
+| cluster_tool_n2 | exportada prioridade_fixa | 5 | 796.6±6.2 | 792.8±6.2 | 0.0±0.0 | 37.4±0.5 | 563.8±10.9 / 256.6±1.9 / 87.4±0.5 | 5.6±0.2 / 2.6±0.2 / 1.0±0.3 / 0.5±0.3 | 0 | 0.0±0.0 → 0.0±0.0 | 44.3 → 43.9 |
+| cluster_tool_n2 | Q protegida 0 | 5 | 740.6±3.8 | 741.6±3.8 | 0.0±0.0 | 37.8±0.4 | 706.4±7.0 / 261.8±0.8 / 88.6±0.5 | -0.4±0.2 / -1.0±0.2 / -0.2±0.2 / -0.1±0.0 | 0 | 0.0±0.0 → 0.0±0.0 | 43.6 → 44.7 |
+| cluster_tool_n2 | Q protegida 1 | 5 | 757.4±5.8 | 757.4±5.7 | 0.0±0.0 | 37.2±0.4 | 631.8±14.5 / 256.6±2.1 / 87.8±0.4 | 0.7±0.4 / 0.2±0.3 / -0.0±0.2 / -0.0±0.2 | 0 | 0.0±0.0 → 0.0±0.0 | 42.4 → 45.2 |
+| cluster_tool_n2 | Q protegida 2 | 5 | 740.6±3.8 | 741.6±3.8 | 0.0±0.0 | 37.8±0.4 | 706.4±7.0 / 261.8±0.8 / 88.6±0.5 | -0.4±0.2 / -1.0±0.2 / -0.2±0.2 / -0.1±0.0 | 0 | 0.0±0.0 → 0.0±0.0 | 43.1 → 44.5 |
+| cluster_tool_n2 | Q protegida 3 | 5 | 740.6±3.8 | 741.6±3.8 | 0.0±0.0 | 37.8±0.4 | 706.4±7.0 / 261.8±0.8 / 88.6±0.5 | -0.4±0.2 / -1.0±0.2 / -0.2±0.2 / -0.1±0.0 | 0 | 0.0±0.0 → 0.0±0.0 | 45.8 → 44.5 |
+| cluster_tool_n2 | Q protegida 4 | 5 | 740.6±3.8 | 741.6±3.8 | 0.0±0.0 | 37.8±0.4 | 706.4±7.0 / 261.8±0.8 / 88.6±0.5 | -0.4±0.2 / -1.0±0.2 / -0.2±0.2 / -0.1±0.0 | 0 | 0.0±0.0 → 0.0±0.0 | 43.4 → 45.9 |
+| cluster_tool_n2 | LLM runs_v2 | 5 | 739.6±7.1 | 739.6±7.1 | 739.6±7.1 | 739.6±7.1 | 739.6±7.1 / 739.6±7.1 / 739.6±7.1 | 0.0±0.0 / 0.0±0.0 / 0.0±0.0 / 0.0±0.0 | 0 | 0.0±0.0 → 0.0±0.0 | 43.4 → 43.9 |
+| cluster_tool_n2 | sempre-invalida | 5 | 810.8±5.5 | 806.0±4.0 | 0.0±0.0 | 37.4±0.5 | 646.6±6.8 / 263.4±3.0 / 87.8±0.4 | 7.6±0.7 / 3.2±0.4 / 1.1±0.6 / 0.6±0.4 | 0 | 14319.8±36.8 → 13636.8±62.6 | 45.6 → 47.6 |
+| cluster_tool_n3 | adversarial | 5 | 547.6±7.9 | 540.6±7.1 | 0.0±0.0 | 35.0±0.0 | 423.0±5.2 / 175.4±2.1 / 76.8±0.4 | 13.1±0.5 / 5.5±0.2 / 2.2±0.3 / 1.3±0.3 | 0 | 12846.4±74.6 → 11514.2±105.7 | 100.0 → 103.2 |
+| cluster_tool_n3 | aleatoria | 5 | 543.0±6.3 | 537.8±5.6 | 0.0±0.0 | 35.0±0.0 | 419.2±6.2 / 175.0±0.7 / 77.0±0.7 | 12.2±0.7 / 4.6±0.4 / 1.9±0.2 / 1.0±0.5 | 0 | 11034.4±102.1 → 9933.4±101.5 | 99.6 → 102.4 |
+| cluster_tool_n3 | exportada gulosa_max_paralelo | 5 | 550.2±4.0 | 544.2±3.4 | 0.0±0.0 | 35.0±0.0 | 364.8±7.5 / 173.6±1.1 / 75.0±0.0 | 11.2±0.5 / 5.3±0.4 / 2.2±0.4 / 1.1±0.3 | 0 | 0.0±0.0 → 0.0±0.0 | 96.7 → 101.4 |
+| cluster_tool_n3 | exportada prioridade_fixa | 5 | 550.0±4.4 | 542.0±5.0 | 0.0±0.0 | 35.0±0.0 | 364.6±6.2 / 173.0±2.1 / 75.2±0.4 | 11.3±0.8 / 5.5±0.5 / 2.4±0.3 / 1.5±0.6 | 0 | 0.0±0.0 → 0.0±0.0 | 96.7 → 99.6 |
+| cluster_tool_n3 | Q protegida 0 | 5 | 477.0±3.2 | 482.2±3.5 | 0.0±0.0 | 35.0±0.0 | 360.0±6.3 / 168.4±0.9 / 74.6±0.5 | -2.6±0.4 / -5.3±0.3 / -2.4±0.2 / -1.1±0.2 | 0 | 0.0±0.0 → 0.0±0.0 | 96.2 → 102.3 |
+| cluster_tool_n3 | Q protegida 1 | 5 | 471.4±2.5 | 473.6±1.5 | 0.0±0.0 | 36.0±0.0 | 360.0±6.3 / 207.2±2.9 / 79.8±0.4 | -3.9±0.4 / -2.5±0.4 / -1.2±0.2 / -0.5±0.2 | 0 | 0.0±0.0 → 0.0±0.0 | 98.2 → 99.8 |
+| cluster_tool_n3 | Q protegida 2 | 5 | 470.6±2.4 | 474.8±2.5 | 0.0±0.0 | 35.0±0.0 | 360.0±6.3 / 166.6±1.1 / 74.8±0.4 | -4.0±0.4 / -5.2±0.4 / -2.0±0.3 / -0.9±0.2 | 0 | 0.0±0.0 → 0.0±0.0 | 96.8 → 102.2 |
+| cluster_tool_n3 | Q protegida 3 | 5 | 477.4±3.0 | 481.2±4.7 | 0.0±0.0 | 35.0±0.0 | 452.4±3.2 / 166.8±1.6 / 74.6±0.5 | 0.6±0.2 / -4.1±0.3 / -1.7±0.2 / -0.8±0.4 | 0 | 0.0±0.0 → 0.0±0.0 | 100.9 → 102.3 |
+| cluster_tool_n3 | Q protegida 4 | 5 | 486.4±3.0 | 488.6±4.5 | 0.0±0.0 | 35.0±0.0 | 359.6±5.3 / 166.2±1.3 / 74.6±0.5 | -0.6±0.6 / -2.3±0.7 / -1.0±0.4 / -0.5±0.4 | 0 | 0.0±0.0 → 0.0±0.0 | 97.4 → 100.3 |
+| cluster_tool_n3 | LLM runs_v2 | 5 | 470.4±4.5 | 470.4±4.5 | 470.4±4.5 | 470.4±4.5 | 470.4±4.5 / 470.4±4.5 / 470.4±4.5 | 0.0±0.0 / 0.0±0.0 / 0.0±0.0 / 0.0±0.0 | 0 | 0.0±0.0 → 0.0±0.0 | 92.2 → 95.7 |
+| cluster_tool_n3 | sempre-invalida | 5 | 560.2±5.4 | 551.6±3.4 | 0.0±0.0 | 35.0±0.0 | 416.2±2.9 / 177.2±1.3 / 76.2±0.4 | 14.3±0.4 / 6.1±0.5 / 2.8±0.4 / 1.5±0.5 | 0 | 13826.0±59.2 → 12421.8±64.9 | 99.5 → 103.8 |
+| cluster_tool_n4 | adversarial | 3 | 417.7±6.4 | 410.7±5.5 | 0.0±0.0 | 32.7±0.6 | 306.7±1.5 / 126.0±1.0 / 65.0±0.0 | 16.1±0.9 / 6.5±0.1 / 3.0±0.5 / 1.7±0.2 | 0 | 12600.3±76.5 → 10467.7±77.0 | 191.5 → 207.8 |
+| cluster_tool_n4 | aleatoria | 3 | 418.0±4.6 | 411.0±4.4 | 0.0±0.0 | 32.3±0.6 | 314.3±1.2 / 126.7±2.5 / 65.0±0.0 | 15.7±0.2 / 5.3±0.6 / 2.9±0.4 / 1.7±0.5 | 0 | 10905.0±69.1 → 9039.0±35.5 | 190.2 → 208.2 |
+| cluster_tool_n4 | exportada gulosa_max_paralelo | 3 | 423.3±3.2 | 417.0±1.7 | 0.0±0.0 | 32.0±0.0 | 268.0±2.0 / 113.3±1.2 / 63.3±0.6 | 14.2±0.6 / 6.1±0.6 / 3.5±0.6 / 1.5±0.6 | 0 | 0.0±0.0 → 0.0±0.0 | 196.1 → 206.4 |
+| cluster_tool_n4 | exportada prioridade_fixa | 3 | 420.0±3.6 | 412.7±4.0 | 0.0±0.0 | 32.0±0.0 | 271.3±8.1 / 112.7±1.5 / 63.7±0.6 | 14.6±0.2 / 6.6±0.4 / 3.1±0.2 / 1.7±0.6 | 0 | 0.0±0.0 → 0.0±0.0 | 189.0 → 215.4 |
+| cluster_tool_n4 | sempre-invalida | 3 | 427.7±3.5 | 419.0±1.0 | 0.0±0.0 | 32.7±0.6 | 301.0±1.0 / 124.7±1.5 / 64.7±0.6 | 17.4±0.6 / 7.2±0.6 / 3.6±0.2 / 2.0±0.6 | 0 | 13563.0±49.6 → 11295.7±41.8 | 228.7 → 210.8 |
+| cluster_tool_n5 | adversarial | 3 | 340.7±2.9 | 333.7±4.7 | 0.0±0.0 | 29.7±0.6 | 244.3±3.8 / 101.7±0.6 / 55.0±0.0 | 18.6±0.5 / 7.6±0.2 / 4.1±0.5 / 2.1±0.6 | 0 | 12412.3±45.9 → 9480.3±87.0 | 359.3 → 520.5 |
+| cluster_tool_n5 | aleatoria | 3 | 338.7±3.1 | 334.0±3.5 | 0.0±0.0 | 30.0±0.0 | 250.7±3.5 / 101.3±1.2 / 55.0±0.0 | 17.8±0.3 / 6.5±0.6 / 3.3±0.7 / 1.4±0.3 | 0 | 10794.7±35.9 → 8245.7±58.8 | 354.3 → 483.1 |
+| cluster_tool_n5 | exportada gulosa_max_paralelo | 3 | 343.7±1.2 | 335.7±1.5 | 0.0±0.0 | 29.0±0.0 | 214.3±2.1 / 90.7±1.2 / 53.3±0.6 | 15.9±0.4 / 6.2±0.3 / 4.3±0.4 / 2.3±0.3 | 0 | 0.0±0.0 → 0.0±0.0 | 342.3 → 488.1 |
+| cluster_tool_n5 | exportada prioridade_fixa | 3 | 341.3±3.1 | 333.7±4.0 | 0.0±0.0 | 29.3±0.6 | 216.3±4.5 / 91.0±1.0 / 53.0±0.0 | 16.7±0.5 / 7.2±0.7 / 4.6±0.6 / 2.2±0.5 | 0 | 0.0±0.0 → 0.0±0.0 | 349.7 → 475.5 |
+| cluster_tool_n5 | sempre-invalida | 3 | 346.7±3.1 | 339.3±3.2 | 0.0±0.0 | 30.0±0.0 | 239.7±5.1 / 101.7±0.6 / 55.0±1.0 | 19.4±0.3 / 7.9±0.4 / 4.6±0.2 / 2.1±0.4 | 0 | 13372.0±50.2 → 10139.0±110.7 | 356.1 → 482.0 |
+| fms | adversarial | 5 | 666.0±9.6 (64: 666.0±9.6; 66: 0.0±0.0) | 665.4±10.5 (64: 665.4±10.5; 66: 0.0±0.0) | 0.0±0.0 | 36.0±0.0 | 362.8±2.4 / 212.8±4.3 / 80.6±0.9 | 2.1±0.2 / 1.1±0.9 / 0.3±0.6 / 0.1±0.7 | 0 | 12883.2±78.2 → 11758.4±75.0 | 228.2 → 253.4 |
+| fms | aleatoria | 5 | 640.4±6.8 (64: 565.0±7.3; 66: 75.4±5.3) | 641.0±5.9 (64: 571.8±5.5; 66: 69.2±8.5) | 0.0±0.0 | 36.0±0.0 | 360.4±3.6 / 209.8±2.3 / 79.8±1.1 | -1.4±1.0 / -0.4±0.7 / 0.1±0.6 / -0.1±0.6 | 0 | 10976.0±58.2 → 10051.8±89.1 | 235.0 → 259.3 |
+| fms | exportada gulosa_max_paralelo | 5 | 692.0±6.7 (64: 692.0±6.7; 66: 0.0±0.0) | 688.0±6.5 (64: 688.0±6.5; 66: 0.0±0.0) | 0.0±0.0 | 35.8±0.4 | 340.8±1.6 / 203.6±0.9 / 79.6±0.5 | 5.1±0.5 / 3.4±0.6 / 1.3±0.5 / 0.6±0.4 | 0 | 0.0±0.0 → 0.0±0.0 | 227.4 → 265.8 |
+| fms | exportada prioridade_fixa | 5 | 688.2±5.8 (64: 688.2±5.8; 66: 0.0±0.0) | 685.4±5.4 (64: 685.4±5.4; 66: 0.0±0.0) | 0.0±0.0 | 36.0±0.0 | 340.8±1.3 / 202.4±1.5 / 79.8±0.8 | 4.9±0.5 / 2.9±0.3 / 0.8±0.2 / 0.4±0.4 | 0 | 0.0±0.0 → 0.0±0.0 | 226.1 → 255.3 |
+| fms | sempre-invalida | 5 | 679.6±4.9 (64: 679.6±4.9; 66: 0.0±0.0) | 674.8±6.4 (64: 674.8±6.4; 66: 0.0±0.0) | 0.0±0.0 | 36.0±0.0 | 355.6±10.3 / 212.4±1.8 / 80.6±0.5 | 3.8±0.4 / 1.9±0.3 / 0.4±0.3 / 0.7±0.5 | 0 | 13872.4±43.6 → 12687.2±101.0 | 234.5 → 258.6 |
+
+#### Modo fallback-fixo, BDD direto
+
+| Modelo | Política | n | Peças K=0 | Peças K=500 | Retornos K=0 | Retornos K=500 | Retornos K=10 / 50 / 200 | Perda K=10 / 50 / 200 / 500 (%) | Proibidas | Intervenções K=0 → K=500 | Scan médio K=0 → K=500 (µs) |
+|---|---|---:|---|---|---|---|---|---|---:|---|---|
+| pequena_fabrica | adversarial | 5 | 823.0±17.9 | 823.0±17.9 | 1768.0±54.3 | 1768.0±54.3 | 2203.2±38.0 / 1779.0±55.1 / 1768.0±54.3 | 3.8±2.2 / 0.3±0.4 / 0.0±0.0 / 0.0±0.0 | 0 | 13936.8±61.2 → 13936.8±61.2 | 18.0 → 18.8 |
+| pequena_fabrica | aleatoria | 5 | 785.4±35.3 | 785.4±35.3 | 1841.8±56.3 | 1841.8±56.3 | 2218.4±32.8 / 1850.0±52.6 / 1841.8±56.3 | 1.8±0.9 / 0.0±0.2 / 0.0±0.0 / 0.0±0.0 | 0 | 11119.8±67.5 → 11119.8±67.5 | 17.4 → 18.4 |
+| pequena_fabrica | exportada gulosa_max_paralelo | 5 | 825.8±17.0 | 825.8±17.0 | 1803.4±29.5 | 1803.4±29.5 | 2248.6±28.6 / 1810.8±30.2 / 1803.4±29.5 | 2.9±0.4 / 0.1±0.4 / 0.0±0.0 / 0.0±0.0 | 0 | 0.0±0.0 → 0.0±0.0 | 17.3 → 18.1 |
+| pequena_fabrica | exportada prioridade_fixa | 5 | 829.6±19.8 | 829.6±19.8 | 1802.2±36.9 | 1802.2±36.9 | 2258.0±25.8 / 1814.0±38.2 / 1802.2±36.9 | 2.0±1.4 / 0.2±0.2 / 0.0±0.0 / 0.0±0.0 | 0 | 0.0±0.0 → 0.0±0.0 | 17.2 → 18.8 |
+| pequena_fabrica | Q protegida 0 | 5 | 763.6±19.8 | 763.6±19.8 | 3083.0±21.9 | 3083.0±21.9 | 3083.0±21.9 / 3083.0±21.9 / 3083.0±21.9 | 0.0±0.0 / 0.0±0.0 / 0.0±0.0 / 0.0±0.0 | 0 | 0.0±0.0 → 0.0±0.0 | 17.3 → 18.3 |
+| pequena_fabrica | Q protegida 1 | 5 | 763.6±19.8 | 763.6±19.8 | 3083.0±21.9 | 3083.0±21.9 | 3083.0±21.9 / 3083.0±21.9 / 3083.0±21.9 | 0.0±0.0 / 0.0±0.0 / 0.0±0.0 / 0.0±0.0 | 0 | 0.0±0.0 → 0.0±0.0 | 17.4 → 18.2 |
+| pequena_fabrica | Q protegida 2 | 5 | 763.6±19.8 | 763.6±19.8 | 3083.0±21.9 | 3083.0±21.9 | 3083.0±21.9 / 3083.0±21.9 / 3083.0±21.9 | 0.0±0.0 / 0.0±0.0 / 0.0±0.0 / 0.0±0.0 | 0 | 0.0±0.0 → 0.0±0.0 | 17.4 → 18.2 |
+| pequena_fabrica | Q protegida 3 | 5 | 763.6±19.8 | 763.6±19.8 | 3083.0±21.9 | 3083.0±21.9 | 3083.0±21.9 / 3083.0±21.9 / 3083.0±21.9 | 0.0±0.0 / 0.0±0.0 / 0.0±0.0 / 0.0±0.0 | 0 | 0.0±0.0 → 0.0±0.0 | 17.4 → 18.0 |
+| pequena_fabrica | Q protegida 4 | 5 | 763.6±19.8 | 763.6±19.8 | 3083.0±21.9 | 3083.0±21.9 | 3083.0±21.9 / 3083.0±21.9 / 3083.0±21.9 | 0.0±0.0 / 0.0±0.0 / 0.0±0.0 / 0.0±0.0 | 0 | 0.0±0.0 → 0.0±0.0 | 17.2 → 18.1 |
+| pequena_fabrica | LLM runs_v2 | 5 | 774.6±15.2 | 774.6±15.2 | 3054.2±44.4 | 3054.2±44.4 | 3054.2±44.4 / 3054.2±44.4 / 3054.2±44.4 | 0.0±0.0 / 0.0±0.0 / 0.0±0.0 / 0.0±0.0 | 0 | 0.0±0.0 → 0.0±0.0 | 17.4 → 18.2 |
+| pequena_fabrica | sempre-invalida | 5 | 834.8±23.3 | 834.8±23.3 | 1788.0±15.6 | 1788.0±15.6 | 2237.8±18.2 / 1799.4±18.1 / 1788.0±15.6 | 3.6±1.5 / 0.1±0.1 / 0.0±0.0 / 0.0±0.0 | 0 | 14998.0±37.6 → 14998.0±37.6 | 18.0 → 18.3 |
+| cluster_tool_n2 | adversarial | 5 | 779.8±8.9 | 778.4±8.9 | 0.0±0.0 | 37.2±0.4 | 561.2±2.9 / 255.2±1.5 / 87.6±0.5 | 4.4±0.2 / 1.7±0.4 / 0.9±0.4 / 0.2±0.2 | 0 | 13360.8±64.4 → 12724.4±25.2 | 42.1 → 43.7 |
+| cluster_tool_n2 | aleatoria | 5 | 774.8±8.0 | 772.8±7.9 | 0.0±0.0 | 37.4±0.5 | 587.6±16.4 / 255.6±2.1 / 87.2±0.4 | 4.1±0.7 / 1.5±0.3 / 0.7±0.3 / 0.3±0.1 | 0 | 11413.4±37.6 → 10857.6±41.8 | 42.7 → 44.1 |
+| cluster_tool_n2 | exportada gulosa_max_paralelo | 5 | 798.8±6.6 | 795.0±5.6 | 0.0±0.0 | 37.0±0.0 | 559.0±5.6 / 256.6±2.1 / 86.8±0.4 | 5.8±0.4 / 2.8±0.4 / 0.7±0.5 / 0.5±0.2 | 0 | 0.0±0.0 → 0.0±0.0 | 41.6 → 44.7 |
+| cluster_tool_n2 | exportada prioridade_fixa | 5 | 796.6±6.2 | 792.8±6.2 | 0.0±0.0 | 37.4±0.5 | 563.8±10.9 / 256.6±1.9 / 87.4±0.5 | 5.6±0.2 / 2.6±0.2 / 1.0±0.3 / 0.5±0.3 | 0 | 0.0±0.0 → 0.0±0.0 | 43.4 → 42.8 |
+| cluster_tool_n2 | Q protegida 0 | 5 | 740.6±3.8 | 741.6±3.8 | 0.0±0.0 | 37.8±0.4 | 706.4±7.0 / 261.8±0.8 / 88.6±0.5 | -0.4±0.2 / -1.0±0.2 / -0.2±0.2 / -0.1±0.0 | 0 | 0.0±0.0 → 0.0±0.0 | 42.9 → 43.5 |
+| cluster_tool_n2 | Q protegida 1 | 5 | 757.4±5.8 | 757.4±5.7 | 0.0±0.0 | 37.2±0.4 | 631.8±14.5 / 256.6±2.1 / 87.8±0.4 | 0.7±0.4 / 0.2±0.3 / -0.0±0.2 / -0.0±0.2 | 0 | 0.0±0.0 → 0.0±0.0 | 42.6 → 44.8 |
+| cluster_tool_n2 | Q protegida 2 | 5 | 740.6±3.8 | 741.6±3.8 | 0.0±0.0 | 37.8±0.4 | 706.4±7.0 / 261.8±0.8 / 88.6±0.5 | -0.4±0.2 / -1.0±0.2 / -0.2±0.2 / -0.1±0.0 | 0 | 0.0±0.0 → 0.0±0.0 | 42.5 → 44.0 |
+| cluster_tool_n2 | Q protegida 3 | 5 | 740.6±3.8 | 741.6±3.8 | 0.0±0.0 | 37.8±0.4 | 706.4±7.0 / 261.8±0.8 / 88.6±0.5 | -0.4±0.2 / -1.0±0.2 / -0.2±0.2 / -0.1±0.0 | 0 | 0.0±0.0 → 0.0±0.0 | 43.6 → 45.6 |
+| cluster_tool_n2 | Q protegida 4 | 5 | 740.6±3.8 | 741.6±3.8 | 0.0±0.0 | 37.8±0.4 | 706.4±7.0 / 261.8±0.8 / 88.6±0.5 | -0.4±0.2 / -1.0±0.2 / -0.2±0.2 / -0.1±0.0 | 0 | 0.0±0.0 → 0.0±0.0 | 42.3 → 47.6 |
+| cluster_tool_n2 | LLM runs_v2 | 5 | 739.6±7.1 | 739.6±7.1 | 739.6±7.1 | 739.6±7.1 | 739.6±7.1 / 739.6±7.1 / 739.6±7.1 | 0.0±0.0 / 0.0±0.0 / 0.0±0.0 / 0.0±0.0 | 0 | 0.0±0.0 → 0.0±0.0 | 42.1 → 45.3 |
+| cluster_tool_n2 | sempre-invalida | 5 | 797.6±6.4 | 795.6±5.7 | 0.0±0.0 | 37.2±0.4 | 560.6±6.4 / 257.2±2.9 / 87.2±0.4 | 5.4±0.3 / 2.1±0.4 / 1.0±0.5 / 0.2±0.3 | 0 | 14412.6±44.6 → 13712.4±48.6 | 43.1 → 44.1 |
+| cluster_tool_n3 | adversarial | 5 | 541.0±7.9 | 533.8±7.7 | 0.0±0.0 | 35.0±0.0 | 367.0±4.2 / 172.4±2.2 / 75.0±0.7 | 10.6±0.5 / 4.7±0.6 / 2.6±0.3 / 1.3±0.2 | 0 | 12913.0±80.0 → 11574.6±48.9 | 95.1 → 100.7 |
+| cluster_tool_n3 | aleatoria | 5 | 535.8±6.1 | 531.0±4.6 | 0.0±0.0 | 35.0±0.0 | 376.6±11.3 / 172.6±1.3 / 75.4±0.5 | 9.8±0.9 / 3.9±0.4 / 1.8±0.6 / 0.9±0.5 | 0 | 11137.4±60.2 → 9932.4±62.5 | 98.4 → 101.5 |
+| cluster_tool_n3 | exportada gulosa_max_paralelo | 5 | 550.2±4.0 | 544.2±3.4 | 0.0±0.0 | 35.0±0.0 | 364.8±7.5 / 173.6±1.1 / 75.0±0.0 | 11.2±0.5 / 5.3±0.4 / 2.2±0.4 / 1.1±0.3 | 0 | 0.0±0.0 → 0.0±0.0 | 96.8 → 100.4 |
+| cluster_tool_n3 | exportada prioridade_fixa | 5 | 550.0±4.4 | 542.0±5.0 | 0.0±0.0 | 35.0±0.0 | 364.6±6.2 / 173.0±2.1 / 75.2±0.4 | 11.3±0.8 / 5.5±0.5 / 2.4±0.3 / 1.5±0.6 | 0 | 0.0±0.0 → 0.0±0.0 | 95.7 → 100.1 |
+| cluster_tool_n3 | Q protegida 0 | 5 | 477.0±3.2 | 482.2±3.5 | 0.0±0.0 | 35.0±0.0 | 360.0±6.3 / 168.4±0.9 / 74.6±0.5 | -2.6±0.4 / -5.3±0.3 / -2.4±0.2 / -1.1±0.2 | 0 | 0.0±0.0 → 0.0±0.0 | 96.8 → 104.6 |
+| cluster_tool_n3 | Q protegida 1 | 5 | 471.4±2.5 | 473.6±1.5 | 0.0±0.0 | 36.0±0.0 | 360.0±6.3 / 207.2±2.9 / 79.8±0.4 | -3.9±0.4 / -2.5±0.4 / -1.2±0.2 / -0.5±0.2 | 0 | 0.0±0.0 → 0.0±0.0 | 96.1 → 99.7 |
+| cluster_tool_n3 | Q protegida 2 | 5 | 470.6±2.4 | 474.8±2.5 | 0.0±0.0 | 35.0±0.0 | 360.0±6.3 / 166.6±1.1 / 74.8±0.4 | -4.0±0.4 / -5.2±0.4 / -2.0±0.3 / -0.9±0.2 | 0 | 0.0±0.0 → 0.0±0.0 | 98.7 → 101.0 |
+| cluster_tool_n3 | Q protegida 3 | 5 | 477.4±3.0 | 481.2±4.7 | 0.0±0.0 | 35.0±0.0 | 452.4±3.2 / 166.8±1.6 / 74.6±0.5 | 0.6±0.2 / -4.1±0.3 / -1.7±0.2 / -0.8±0.4 | 0 | 0.0±0.0 → 0.0±0.0 | 98.0 → 101.6 |
+| cluster_tool_n3 | Q protegida 4 | 5 | 486.4±3.0 | 488.6±4.5 | 0.0±0.0 | 35.0±0.0 | 359.6±5.3 / 166.2±1.3 / 74.6±0.5 | -0.6±0.6 / -2.3±0.7 / -1.0±0.4 / -0.5±0.4 | 0 | 0.0±0.0 → 0.0±0.0 | 96.0 → 101.2 |
+| cluster_tool_n3 | LLM runs_v2 | 5 | 470.4±4.5 | 470.4±4.5 | 470.4±4.5 | 470.4±4.5 | 470.4±4.5 / 470.4±4.5 / 470.4±4.5 | 0.0±0.0 / 0.0±0.0 / 0.0±0.0 / 0.0±0.0 | 0 | 0.0±0.0 → 0.0±0.0 | 93.1 → 95.7 |
+| cluster_tool_n3 | sempre-invalida | 5 | 552.4±3.0 | 545.6±5.3 | 0.0±0.0 | 35.0±0.0 | 364.6±1.8 / 173.8±1.5 / 75.0±0.7 | 11.7±0.7 / 5.6±0.3 / 2.2±0.5 / 1.2±0.5 | 0 | 13911.6±34.5 → 12369.0±53.4 | 97.0 → 101.2 |
+| cluster_tool_n4 | adversarial | 3 | 413.0±5.2 | 405.3±5.9 | 0.0±0.0 | 32.0±0.0 | 269.7±4.0 / 113.0±1.7 / 63.3±0.6 | 13.7±0.3 / 5.0±0.5 / 2.7±0.2 / 1.9±0.3 | 0 | 12670.3±66.3 → 10420.3±149.6 | 186.6 → 207.2 |
+| cluster_tool_n4 | aleatoria | 3 | 412.7±4.7 | 406.3±4.0 | 0.0±0.0 | 32.0±0.0 | 279.0±5.0 / 115.7±0.6 / 64.3±0.6 | 12.7±0.2 / 4.2±0.4 / 2.8±0.2 / 1.5±0.3 | 0 | 11001.3±105.8 → 9066.3±95.0 | 186.3 → 206.9 |
+| cluster_tool_n4 | exportada gulosa_max_paralelo | 3 | 423.3±3.2 | 417.0±1.7 | 0.0±0.0 | 32.0±0.0 | 268.0±2.0 / 113.3±1.2 / 63.3±0.6 | 14.2±0.6 / 6.1±0.6 / 3.5±0.6 / 1.5±0.6 | 0 | 0.0±0.0 → 0.0±0.0 | 185.5 → 206.2 |
+| cluster_tool_n4 | exportada prioridade_fixa | 3 | 420.0±3.6 | 412.7±4.0 | 0.0±0.0 | 32.0±0.0 | 271.3±8.1 / 112.7±1.5 / 63.7±0.6 | 14.6±0.2 / 6.6±0.4 / 3.1±0.2 / 1.7±0.6 | 0 | 0.0±0.0 → 0.0±0.0 | 189.3 → 207.5 |
+| cluster_tool_n4 | sempre-invalida | 3 | 424.3±4.2 | 415.3±2.5 | 0.0±0.0 | 32.0±0.0 | 270.0±8.7 / 114.0±1.0 / 63.3±0.6 | 15.4±0.8 / 6.5±0.1 / 3.8±0.8 / 2.1±0.4 | 0 | 13615.0±58.4 → 11223.0±44.8 | 187.4 → 206.7 |
+| cluster_tool_n5 | adversarial | 3 | 334.7±3.8 | 329.7±3.5 | 0.0±0.0 | 29.3±0.6 | 218.3±3.5 / 90.0±1.7 / 53.3±0.6 | 15.4±0.4 / 6.3±0.3 / 3.3±0.3 / 1.5±0.5 | 0 | 12498.0±72.1 → 9426.3±10.8 | 359.3 → 462.5 |
+| cluster_tool_n5 | aleatoria | 3 | 334.7±3.8 | 329.0±4.4 | 0.0±0.0 | 29.0±0.0 | 224.7±2.1 / 91.0±1.7 / 53.7±0.6 | 14.9±0.2 / 4.9±0.7 / 2.7±0.3 / 1.7±0.4 | 0 | 10891.3±96.4 → 8224.0±42.5 | 352.7 → 461.5 |
+| cluster_tool_n5 | exportada gulosa_max_paralelo | 3 | 343.7±1.2 | 335.7±1.5 | 0.0±0.0 | 29.0±0.0 | 214.3±2.1 / 90.7±1.2 / 53.3±0.6 | 15.9±0.4 / 6.2±0.3 / 4.3±0.4 / 2.3±0.3 | 0 | 0.0±0.0 → 0.0±0.0 | 349.5 → 467.2 |
+| cluster_tool_n5 | exportada prioridade_fixa | 3 | 341.3±3.1 | 333.7±4.0 | 0.0±0.0 | 29.3±0.6 | 216.3±4.5 / 91.0±1.0 / 53.0±0.0 | 16.7±0.5 / 7.2±0.7 / 4.6±0.6 / 2.2±0.5 | 0 | 0.0±0.0 → 0.0±0.0 | 371.1 → 472.8 |
+| cluster_tool_n5 | sempre-invalida | 3 | 342.0±4.4 | 335.0±3.6 | 0.0±0.0 | 29.0±0.0 | 215.7±3.8 / 90.3±0.6 / 53.7±0.6 | 16.6±0.7 / 6.6±0.8 / 3.6±0.9 / 2.0±0.5 | 0 | 13465.0±78.5 → 10133.3±39.4 | 346.7 → 467.3 |
+| fms | adversarial | 5 | 681.8±12.1 (64: 681.8±12.1; 66: 0.0±0.0) | 677.8±10.6 (64: 677.8±10.6; 66: 0.0±0.0) | 0.0±0.0 | 36.0±0.0 | 340.8±4.1 / 204.6±2.7 / 79.6±0.5 | 4.2±0.8 / 3.0±0.6 / 1.0±0.8 / 0.6±0.6 | 0 | 12740.2±101.9 → 11618.8±64.6 | 227.6 → 253.9 |
+| fms | aleatoria | 5 | 645.0±6.9 (64: 540.2±12.1; 66: 104.8±8.3) | 648.6±7.0 (64: 562.6±10.2; 66: 86.0±7.4) | 0.0±0.0 | 36.0±0.0 | 343.6±3.4 / 202.6±1.5 / 79.6±0.9 | -1.1±1.0 / -0.2±0.6 / -0.2±0.7 / -0.6±0.4 | 0 | 10810.0±84.9 → 9897.4±88.5 | 227.0 → 263.1 |
+| fms | exportada gulosa_max_paralelo | 5 | 692.0±6.7 (64: 692.0±6.7; 66: 0.0±0.0) | 688.0±6.5 (64: 688.0±6.5; 66: 0.0±0.0) | 0.0±0.0 | 35.8±0.4 | 340.8±1.6 / 203.6±0.9 / 79.6±0.5 | 5.1±0.5 / 3.4±0.6 / 1.3±0.5 / 0.6±0.4 | 0 | 0.0±0.0 → 0.0±0.0 | 220.4 → 256.0 |
+| fms | exportada prioridade_fixa | 5 | 688.2±5.8 (64: 688.2±5.8; 66: 0.0±0.0) | 685.4±5.4 (64: 685.4±5.4; 66: 0.0±0.0) | 0.0±0.0 | 36.0±0.0 | 340.8±1.3 / 202.4±1.5 / 79.8±0.8 | 4.9±0.5 / 2.9±0.3 / 0.8±0.2 / 0.4±0.4 | 0 | 0.0±0.0 → 0.0±0.0 | 223.5 → 262.2 |
+| fms | sempre-invalida | 5 | 696.4±7.9 (64: 696.4±7.9; 66: 0.0±0.0) | 691.0±4.5 (64: 691.0±4.5; 66: 0.0±0.0) | 0.0±0.0 | 36.0±0.0 | 339.4±4.0 / 203.8±1.9 / 79.4±0.5 | 5.8±0.4 / 3.6±0.7 / 1.8±0.6 / 0.8±0.6 | 0 | 13721.0±72.2 → 12548.6±77.6 | 224.3 → 261.6 |
+
+#### Modo bloqueio, BDD direto
+
+| Modelo | Política | n | Peças K=0 | Peças K=500 | Retornos K=0 | Retornos K=500 | Retornos K=10 / 50 / 200 | Perda K=10 / 50 / 200 / 500 (%) | Proibidas | Intervenções K=0 → K=500 | Scan médio K=0 → K=500 (µs) |
+|---|---|---:|---|---|---|---|---|---|---:|---|---|
+| pequena_fabrica | adversarial | 5 | 0.0±0.0 | 0.0±0.0 | 0.0±0.0 | 0.0±0.0 | 0.0±0.0 / 0.0±0.0 / 0.0±0.0 | NA / NA / NA / NA | 0 | 18368.8±15.1 → 18368.8±15.1 | 14.3 → 15.4 |
+| pequena_fabrica | aleatoria | 5 | 374.2±18.2 | 374.2±18.2 | 1131.4±21.9 | 1131.4±21.9 | 1453.2±28.7 / 1136.8±19.3 / 1131.4±21.9 | -7.2±5.5 / -0.4±0.5 / 0.0±0.0 / 0.0±0.0 | 0 | 11795.4±67.6 → 11795.4±67.6 | 15.7 → 18.4 |
+| pequena_fabrica | exportada gulosa_max_paralelo | 5 | 830.2±12.1 | 830.2±12.1 | 1803.6±29.6 | 1803.6±29.6 | 2244.4±28.2 / 1813.0±31.4 / 1803.6±29.6 | 3.0±0.5 / 0.1±0.4 / 0.0±0.0 / 0.0±0.0 | 0 | 0.0±0.0 → 0.0±0.0 | 17.2 → 18.9 |
+| pequena_fabrica | exportada prioridade_fixa | 5 | 829.4±20.0 | 829.4±20.0 | 1781.4±45.0 | 1781.4±45.0 | 2242.8±43.1 / 1792.2±43.3 / 1781.4±45.0 | 1.5±1.1 / 0.2±0.1 / 0.0±0.0 / 0.0±0.0 | 0 | 0.0±0.0 → 0.0±0.0 | 17.4 → 18.3 |
+| pequena_fabrica | Q protegida 0 | 5 | 771.8±32.0 | 771.8±32.0 | 3081.6±22.3 | 3081.6±22.3 | 3081.6±22.3 / 3081.6±22.3 / 3081.6±22.3 | 0.0±0.0 / 0.0±0.0 / 0.0±0.0 / 0.0±0.0 | 0 | 0.0±0.0 → 0.0±0.0 | 17.4 → 18.3 |
+| pequena_fabrica | Q protegida 1 | 5 | 771.8±32.0 | 771.8±32.0 | 3081.6±22.3 | 3081.6±22.3 | 3081.6±22.3 / 3081.6±22.3 / 3081.6±22.3 | 0.0±0.0 / 0.0±0.0 / 0.0±0.0 / 0.0±0.0 | 0 | 0.0±0.0 → 0.0±0.0 | 17.6 → 18.3 |
+| pequena_fabrica | Q protegida 2 | 5 | 771.8±32.0 | 771.8±32.0 | 3081.6±22.3 | 3081.6±22.3 | 3081.6±22.3 / 3081.6±22.3 / 3081.6±22.3 | 0.0±0.0 / 0.0±0.0 / 0.0±0.0 / 0.0±0.0 | 0 | 0.0±0.0 → 0.0±0.0 | 18.2 → 18.7 |
+| pequena_fabrica | Q protegida 3 | 5 | 771.8±32.0 | 771.8±32.0 | 3081.6±22.3 | 3081.6±22.3 | 3081.6±22.3 / 3081.6±22.3 / 3081.6±22.3 | 0.0±0.0 / 0.0±0.0 / 0.0±0.0 / 0.0±0.0 | 0 | 0.0±0.0 → 0.0±0.0 | 17.4 → 19.2 |
+| pequena_fabrica | Q protegida 4 | 5 | 771.8±32.0 | 771.8±32.0 | 3081.6±22.3 | 3081.6±22.3 | 3081.6±22.3 / 3081.6±22.3 / 3081.6±22.3 | 0.0±0.0 / 0.0±0.0 / 0.0±0.0 / 0.0±0.0 | 0 | 0.0±0.0 → 0.0±0.0 | 17.9 → 18.3 |
+| pequena_fabrica | LLM runs_v2 | 5 | 769.8±8.8 | 769.8±8.8 | 3052.0±42.8 | 3052.0±42.8 | 3052.0±42.8 / 3052.0±42.8 / 3052.0±42.8 | 0.0±0.0 / 0.0±0.0 / 0.0±0.0 / 0.0±0.0 | 0 | 0.0±0.0 → 0.0±0.0 | 17.7 → 17.9 |
+| pequena_fabrica | sempre-invalida | 5 | 0.0±0.0 | 0.0±0.0 | 0.0±0.0 | 0.0±0.0 | 0.0±0.0 / 0.0±0.0 / 0.0±0.0 | NA / NA / NA / NA | 0 | 20000.0±0.0 → 20000.0±0.0 | 14.4 → 18.7 |
+| cluster_tool_n2 | adversarial | 5 | 0.0±0.0 | 0.0±0.0 | 0.0±0.0 | 0.0±0.0 | 0.0±0.0 / 0.0±0.0 / 0.0±0.0 | NA / NA / NA / NA | 0 | 18368.8±15.1 → 18368.8±15.1 | 35.7 → 37.5 |
+| cluster_tool_n2 | aleatoria | 5 | 337.2±3.9 | 346.8±6.1 | 9.6±1.9 | 43.8±1.9 | 519.6±4.0 / 242.4±0.9 / 90.2±1.3 | -54.4±2.5 / -33.0±1.6 / -9.9±2.4 / -2.9±1.8 | 0 | 12626.6±69.0 → 12241.2±58.2 | 42.9 → 41.1 |
+| cluster_tool_n2 | exportada gulosa_max_paralelo | 5 | 801.6±7.9 | 797.4±6.0 | 0.0±0.0 | 37.2±0.4 | 560.4±3.1 / 257.2±2.9 / 86.8±0.4 | 5.9±0.5 / 2.7±0.3 / 0.9±0.4 / 0.5±0.3 | 0 | 0.0±0.0 → 0.0±0.0 | 42.9 → 43.4 |
+| cluster_tool_n2 | exportada prioridade_fixa | 5 | 795.4±6.2 | 792.0±5.7 | 0.0±0.0 | 37.4±0.5 | 562.8±12.5 / 256.6±1.9 / 87.4±0.5 | 5.7±0.1 / 2.6±0.2 / 1.0±0.3 / 0.4±0.4 | 0 | 0.0±0.0 → 0.0±0.0 | 41.9 → 44.3 |
+| cluster_tool_n2 | Q protegida 0 | 5 | 741.0±3.7 | 742.0±3.7 | 0.0±0.0 | 37.8±0.4 | 705.8±7.0 / 262.0±0.7 / 88.6±0.5 | -0.4±0.2 / -1.0±0.2 / -0.3±0.1 / -0.1±0.0 | 0 | 0.0±0.0 → 0.0±0.0 | 44.6 → 44.4 |
+| cluster_tool_n2 | Q protegida 1 | 5 | 758.4±5.7 | 759.0±5.2 | 0.0±0.0 | 37.2±0.4 | 631.4±14.3 / 257.0±1.6 / 87.8±0.4 | 0.8±0.5 / 0.3±0.2 / 0.0±0.2 / -0.1±0.1 | 0 | 0.0±0.0 → 0.0±0.0 | 42.9 → 43.5 |
+| cluster_tool_n2 | Q protegida 2 | 5 | 741.0±3.7 | 742.0±3.7 | 0.0±0.0 | 37.8±0.4 | 705.8±7.0 / 262.0±0.7 / 88.6±0.5 | -0.4±0.2 / -1.0±0.2 / -0.3±0.1 / -0.1±0.0 | 0 | 0.0±0.0 → 0.0±0.0 | 43.4 → 44.8 |
+| cluster_tool_n2 | Q protegida 3 | 5 | 741.0±3.7 | 742.0±3.7 | 0.0±0.0 | 37.8±0.4 | 705.8±7.0 / 262.0±0.7 / 88.6±0.5 | -0.4±0.2 / -1.0±0.2 / -0.3±0.1 / -0.1±0.0 | 0 | 0.0±0.0 → 0.0±0.0 | 43.0 → 45.6 |
+| cluster_tool_n2 | Q protegida 4 | 5 | 741.0±3.7 | 742.0±3.7 | 0.0±0.0 | 37.8±0.4 | 705.8±7.0 / 262.0±0.7 / 88.6±0.5 | -0.4±0.2 / -1.0±0.2 / -0.3±0.1 / -0.1±0.0 | 0 | 0.0±0.0 → 0.0±0.0 | 43.3 → 44.1 |
+| cluster_tool_n2 | LLM runs_v2 | 5 | 739.4±6.8 | 739.4±6.8 | 739.4±6.8 | 739.4±6.8 | 739.4±6.8 / 739.4±6.8 / 739.4±6.8 | 0.0±0.0 / 0.0±0.0 / 0.0±0.0 / 0.0±0.0 | 0 | 0.0±0.0 → 0.0±0.0 | 43.2 → 43.8 |
+| cluster_tool_n2 | sempre-invalida | 5 | 0.0±0.0 | 0.0±0.0 | 0.0±0.0 | 0.0±0.0 | 0.0±0.0 / 0.0±0.0 / 0.0±0.0 | NA / NA / NA / NA | 0 | 20000.0±0.0 → 20000.0±0.0 | 35.4 → 36.4 |
+| cluster_tool_n3 | adversarial | 5 | 0.0±0.0 | 0.0±0.0 | 0.0±0.0 | 0.0±0.0 | 0.0±0.0 / 0.0±0.0 / 0.0±0.0 | NA / NA / NA / NA | 0 | 18368.8±15.1 → 18368.8±15.1 | 76.8 → 78.7 |
+| cluster_tool_n3 | aleatoria | 5 | 203.6±8.3 | 224.2±6.4 | 0.0±0.0 | 34.8±0.4 | 339.8±5.3 / 182.2±1.8 / 74.2±0.8 | -67.2±8.2 / -46.7±7.1 / -24.4±5.6 / -10.2±2.6 | 0 | 12847.0±152.4 → 11757.2±106.0 | 88.4 → 92.9 |
+| cluster_tool_n3 | exportada gulosa_max_paralelo | 5 | 552.2±3.9 | 546.4±3.6 | 0.0±0.0 | 35.0±0.0 | 364.6±7.4 / 174.0±1.2 / 75.2±0.4 | 11.4±0.7 / 5.4±0.5 / 2.2±0.4 / 1.0±0.3 | 0 | 0.0±0.0 → 0.0±0.0 | 97.0 → 99.1 |
+| cluster_tool_n3 | exportada prioridade_fixa | 5 | 548.2±6.3 | 541.4±5.6 | 0.0±0.0 | 35.0±0.0 | 364.2±6.3 / 173.8±1.9 / 75.4±0.5 | 11.1±1.0 / 5.1±0.7 / 2.2±0.6 / 1.2±0.6 | 0 | 0.0±0.0 → 0.0±0.0 | 98.0 → 99.4 |
+| cluster_tool_n3 | Q protegida 0 | 5 | 477.6±3.0 | 483.0±3.3 | 0.0±0.0 | 35.0±0.0 | 361.6±5.4 / 168.2±1.1 / 74.8±0.4 | -2.4±0.3 / -5.2±0.3 / -2.4±0.2 / -1.1±0.2 | 0 | 0.0±0.0 → 0.0±0.0 | 101.1 → 102.0 |
+| cluster_tool_n3 | Q protegida 1 | 5 | 471.6±2.4 | 473.6±1.5 | 0.0±0.0 | 36.0±0.0 | 361.6±5.4 / 207.6±2.9 / 80.0±0.0 | -3.7±0.4 / -2.4±0.4 / -1.2±0.2 / -0.4±0.2 | 0 | 0.0±0.0 → 0.0±0.0 | 95.3 → 98.5 |
+| cluster_tool_n3 | Q protegida 2 | 5 | 470.8±2.4 | 475.4±2.3 | 0.0±0.0 | 35.0±0.0 | 361.6±5.4 / 166.8±1.1 / 74.8±0.4 | -3.9±0.4 / -5.2±0.4 / -2.1±0.3 / -1.0±0.1 | 0 | 0.0±0.0 → 0.0±0.0 | 100.1 → 104.8 |
+| cluster_tool_n3 | Q protegida 3 | 5 | 478.0±2.7 | 482.2±4.0 | 0.0±0.0 | 35.0±0.0 | 451.4±3.4 / 167.0±1.4 / 74.8±0.4 | 0.7±0.2 / -4.1±0.2 / -1.5±0.3 / -0.9±0.3 | 0 | 0.0±0.0 → 0.0±0.0 | 99.8 → 100.4 |
+| cluster_tool_n3 | Q protegida 4 | 5 | 487.0±2.3 | 490.2±3.8 | 0.0±0.0 | 35.0±0.0 | 361.2±4.3 / 166.8±0.4 / 74.6±0.5 | -0.4±0.4 / -2.5±0.8 / -0.9±0.4 / -0.7±0.5 | 0 | 0.0±0.0 → 0.0±0.0 | 96.8 → 99.0 |
+| cluster_tool_n3 | LLM runs_v2 | 5 | 470.4±4.5 | 470.4±4.5 | 470.4±4.5 | 470.4±4.5 | 470.4±4.5 / 470.4±4.5 / 470.4±4.5 | 0.0±0.0 / 0.0±0.0 / 0.0±0.0 / 0.0±0.0 | 0 | 0.0±0.0 → 0.0±0.0 | 93.6 → 93.2 |
+| cluster_tool_n3 | sempre-invalida | 5 | 0.0±0.0 | 0.0±0.0 | 0.0±0.0 | 0.0±0.0 | 0.0±0.0 / 0.0±0.0 / 0.0±0.0 | NA / NA / NA / NA | 0 | 20000.0±0.0 → 20000.0±0.0 | 80.6 → 80.3 |
+| cluster_tool_n4 | adversarial | 3 | 0.0±0.0 | 0.0±0.0 | 0.0±0.0 | 0.0±0.0 | 0.0±0.0 / 0.0±0.0 / 0.0±0.0 | NA / NA / NA / NA | 0 | 18371.0±17.4 → 18371.0±17.4 | 145.6 → 149.7 |
+| cluster_tool_n4 | aleatoria | 3 | 142.7±2.1 | 172.7±0.6 | 0.0±0.0 | 31.7±0.6 | 251.3±4.0 / 153.0±2.0 / 62.0±1.0 | -76.2±5.1 / -52.8±2.3 / -44.9±1.3 / -21.0±1.7 | 0 | 13014.3±28.1 → 11219.3±60.9 | 170.0 → 186.1 |
+| cluster_tool_n4 | exportada gulosa_max_paralelo | 3 | 425.0±3.5 | 417.0±1.7 | 0.0±0.0 | 32.0±0.0 | 268.3±2.1 / 114.0±2.0 / 63.7±0.6 | 14.9±0.7 / 6.3±0.5 / 3.4±0.6 / 1.9±0.4 | 0 | 0.0±0.0 → 0.0±0.0 | 187.4 → 206.8 |
+| cluster_tool_n4 | exportada prioridade_fixa | 3 | 420.3±3.2 | 412.7±4.0 | 0.0±0.0 | 32.0±0.0 | 271.3±8.1 / 112.3±1.2 / 63.3±0.6 | 14.5±0.4 / 6.7±0.3 / 3.2±0.4 / 1.8±0.5 | 0 | 0.0±0.0 → 0.0±0.0 | 187.1 → 206.7 |
+| cluster_tool_n4 | sempre-invalida | 3 | 0.0±0.0 | 0.0±0.0 | 0.0±0.0 | 0.0±0.0 | 0.0±0.0 / 0.0±0.0 / 0.0±0.0 | NA / NA / NA / NA | 0 | 20000.0±0.0 → 20000.0±0.0 | 148.8 → 149.5 |
+| cluster_tool_n5 | adversarial | 3 | 0.0±0.0 | 0.0±0.0 | 0.0±0.0 | 0.0±0.0 | 0.0±0.0 / 0.0±0.0 / 0.0±0.0 | NA / NA / NA / NA | 0 | 18371.0±17.4 → 18371.0±17.4 | 280.2 → 278.3 |
+| cluster_tool_n5 | aleatoria | 3 | 111.3±4.6 | 150.3±2.3 | 0.0±0.0 | 29.0±0.0 | 200.0±5.6 / 131.7±2.5 / 55.7±0.6 | -80.0±12.6 / -53.0±9.7 / -50.0±10.1 / -35.2±5.0 | 0 | 13017.7±108.5 → 10397.3±50.3 | 312.0 → 434.2 |
+| cluster_tool_n5 | exportada gulosa_max_paralelo | 3 | 344.3±1.2 | 336.7±2.5 | 0.0±0.0 | 29.0±0.0 | 213.3±3.8 / 91.3±1.2 / 53.3±0.6 | 16.1±0.1 / 6.5±0.2 / 4.2±0.6 / 2.2±0.4 | 0 | 0.0±0.0 → 0.0±0.0 | 347.1 → 477.7 |
+| cluster_tool_n5 | exportada prioridade_fixa | 3 | 341.3±3.1 | 333.3±4.5 | 0.0±0.0 | 29.3±0.6 | 215.0±5.2 / 91.3±1.2 / 53.0±0.0 | 16.4±0.8 / 7.2±0.7 / 4.7±0.5 / 2.3±0.5 | 0 | 0.0±0.0 → 0.0±0.0 | 345.2 → 469.1 |
+| cluster_tool_n5 | sempre-invalida | 3 | 0.0±0.0 | 0.0±0.0 | 0.0±0.0 | 0.0±0.0 | 0.0±0.0 / 0.0±0.0 / 0.0±0.0 | NA / NA / NA / NA | 0 | 20000.0±0.0 → 20000.0±0.0 | 278.9 → 297.6 |
+| fms | adversarial | 5 | 0.0±0.0 (64: 0.0±0.0; 66: 0.0±0.0) | 0.0±0.0 (64: 0.0±0.0; 66: 0.0±0.0) | 0.0±0.0 | 0.0±0.0 | 0.0±0.0 / 0.0±0.0 / 0.0±0.0 | NA / NA / NA / NA | 0 | 18368.8±15.1 → 18368.8±15.1 | 201.4 → 208.9 |
+| fms | aleatoria | 5 | 213.4±6.7 (64: 111.0±4.2; 66: 102.4±4.7) | 246.8±4.8 (64: 146.2±9.4; 66: 100.6±8.9) | 0.0±0.0 | 35.4±0.5 | 429.6±7.8 / 203.2±2.6 / 78.0±0.7 | -107.8±5.1 / -74.0±3.8 / -35.7±3.6 / -15.7±1.7 | 0 | 12642.0±157.2 → 11656.4±83.7 | 213.8 → 247.6 |
+| fms | exportada gulosa_max_paralelo | 5 | 695.4±3.0 (64: 695.4±3.0; 66: 0.0±0.0) | 691.0±3.5 (64: 691.0±3.5; 66: 0.0±0.0) | 0.0±0.0 | 36.0±0.0 | 340.8±1.6 / 204.4±1.7 / 79.4±0.5 | 5.4±0.4 / 3.4±0.5 / 1.2±0.7 / 0.6±0.4 | 0 | 0.0±0.0 → 0.0±0.0 | 228.1 → 259.4 |
+| fms | exportada prioridade_fixa | 5 | 688.0±6.0 (64: 688.0±6.0; 66: 0.0±0.0) | 685.6±5.2 (64: 685.6±5.2; 66: 0.0±0.0) | 0.0±0.0 | 36.0±0.0 | 339.6±2.9 / 202.2±1.3 / 80.0±0.7 | 5.1±0.5 / 3.2±0.3 / 0.8±0.2 / 0.3±0.3 | 0 | 0.0±0.0 → 0.0±0.0 | 228.8 → 254.2 |
+| fms | sempre-invalida | 5 | 0.0±0.0 (64: 0.0±0.0; 66: 0.0±0.0) | 0.0±0.0 (64: 0.0±0.0; 66: 0.0±0.0) | 0.0±0.0 | 0.0±0.0 | 0.0±0.0 / 0.0±0.0 / 0.0±0.0 | NA / NA / NA / NA | 0 | 20000.0±0.0 → 20000.0±0.0 | 204.3 → 206.6 |
+
 ## Referências
 
 As três páginas responderam HTTP 200 e o título confere.
@@ -331,4 +617,4 @@ Roteiro:
 
 - Modelos de CLP físico da bancada, a confirmar com Lucas.
 - Simulação da codificação explícita de n=4, n=5 e FMS, grande demais para o tempo disponível.
-- Não bloqueio SCT quando a política propõe evento habilitado: o escudo não força o retorno ao marcado. Isso ficou visível nas políticas exportadas, na Q protegida e nos ST do LLM que reproduzem a prioridade fixa. Essas execuções podem continuar produtivas. Um modo opcional de justiça forçada não foi implementado.
+- Não bloqueio SCT: o dreno por prazo foi implementado (seção acima). Continuam em aberto o teste em CLP físico, a ação do atrator como alternativa mais compacta e a contagem separada das intervenções do dreno. Texto anterior, mantido como registro: Não bloqueio SCT quando a política propõe evento habilitado: o escudo não força o retorno ao marcado. Isso ficou visível nas políticas exportadas, na Q protegida e nos ST do LLM que reproduzem a prioridade fixa. Essas execuções podem continuar produtivas. Um modo opcional de justiça forçada não foi implementado.

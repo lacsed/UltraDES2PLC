@@ -20,6 +20,7 @@ internal sealed class ShieldGenerator
     private readonly string _wrapperBody;
     private readonly IdentifierSanitizer _names;
 
+    internal ShieldDrainAnalysis? Drain { get; }
     internal string FunctionBlockName { get; }
     internal string WrapperProgramName { get; }
 
@@ -30,12 +31,14 @@ internal sealed class ShieldGenerator
         if (!Enum.IsDefined(options.FallbackSelection)) throw new ArgumentOutOfRangeException(nameof(options.FallbackSelection));
         if (!Enum.IsDefined(options.InterventionMode)) throw new ArgumentOutOfRangeException(nameof(options.InterventionMode));
         if (!Enum.IsDefined(options.UncontrollableEdgeMode)) throw new ArgumentOutOfRangeException(nameof(options.UncontrollableEdgeMode));
+        if (!Enum.IsDefined(options.NonblockingMode)) throw new ArgumentOutOfRangeException(nameof(options.NonblockingMode));
 
         // Reserve the fixed interface before allocating event aliases and automaton state names.
         var names = new IdentifierSanitizer();
         foreach (var name in new[] { "RESET", "proposal", "requested_action", "fb_cursor", "fb_pos", "fb_k", "fb_chosen", "fb_clock", "fb_best", "intervention_count", "queued_ev",
                      "fired_unc", "proposal_blocked", "proposal_deferred", "fallback_used", "invalid_proposal",
-                     "multiple_proposals", "queue_overflow", DirectBddCodeEmitter.VarTable, DirectBddCodeEmitter.LowTable,
+                     "multiple_proposals", "queue_overflow", "dr_prazo", "dr_mode", "dr_marked", "dr_action", "dr_node", "dr_comp", "dr_off", "dr_child", "dr_hit",
+                     DirectBddCodeEmitter.VarTable, DirectBddCodeEmitter.LowTable,
                      DirectBddCodeEmitter.HighTable, DirectBddCodeEmitter.BitsArray, DirectBddCodeEmitter.NodeVar })
             names.Reserve(name);
 
@@ -52,10 +55,18 @@ internal sealed class ShieldGenerator
 
         var edgeMode = options.EnableEdgeDetection ? options.UncontrollableEdgeMode : EdgeTriggerMode.Level;
         var queue = options.EnableEventQueue && _model.UncontrollableEvents.Count > 0;
+        if (options.NonblockingMode == ShieldNonblockingMode.DeadlineDrain)
+        {
+            Drain = ShieldDrainAnalysis.Compute(_model);
+            if (Drain.UncoveredStates > 0 || Drain.RankViolations > 0)
+                throw new InvalidOperationException(
+                    $"Deadline drain requires the attractor to the marked set to cover every reachable closed-loop state and every drain event to decrease the rank. " +
+                    $"States: {Drain.Nodes.Count}, outside the attractor: {Drain.UncoveredStates}, rank violations: {Drain.RankViolations}. No drain shield was generated.");
+        }
         DeclareVariables(automata, edgeMode, queue);
         _wrapperLocals = [PlcVarDecl.Derived(instance, FunctionBlockName), .. _inputs, .. _outputs];
         _wrapperBody = BuildWrapperBody(instance);
-        _body = new ShieldScanEmitter(_model, options, _events, automata, _observations).Build(edgeMode, queue);
+        _body = new ShieldScanEmitter(_model, options, _events, automata, _observations, Drain).Build(edgeMode, queue);
     }
 
     private void DeclareVariables(DesAutomatonModel[] automata, EdgeTriggerMode edgeMode, bool queue)
@@ -88,6 +99,26 @@ internal sealed class ShieldGenerator
             PlcVarDecl.DInt("intervention_count"), PlcVarDecl.Bool("queue_overflow")]);
 
         _locals.Add(PlcVarDecl.Int("requested_action"));
+        if (Drain is { } drainDecl)
+        {
+            _locals.Add(PlcVarDecl.Int("dr_prazo", 0));
+            _outputs.Add(PlcVarDecl.Bool("dr_mode"));
+            _locals.Add(PlcVarDecl.Bool("dr_marked", true));
+            _locals.Add(PlcVarDecl.Int("dr_action"));
+            if (drainDecl.SupervisorFlagsSuffice)
+                _locals.Add(PlcVarDecl.Bool("dr_hit"));
+            if (_model.DirectBdd is not null)
+            {
+                var diagram = ShieldDrainDiagram.Build(drainDecl);
+                if (diagram.Root >= 0)
+                {
+                    _locals.Add(PlcVarDecl.Int("dr_node"));
+                    _locals.Add(PlcVarDecl.IntArray("dr_comp", diagram.Nodes.Count));
+                    _locals.Add(PlcVarDecl.IntArray("dr_off", diagram.Nodes.Count));
+                    _locals.Add(PlcVarDecl.IntArray("dr_child", Math.Max(1, diagram.EdgeCount)));
+                }
+            }
+        }
         if (_options.InterventionMode == ShieldInterventionMode.Fallback && _options.FallbackSelection == ShieldFallbackSelection.RoundRobin)
             _locals.AddRange([PlcVarDecl.Int("fb_cursor", 1), PlcVarDecl.Int("fb_pos"), PlcVarDecl.Int("fb_k"), PlcVarDecl.Int("fb_chosen")]);
         if (_options.InterventionMode == ShieldInterventionMode.Fallback && _options.FallbackSelection == ShieldFallbackSelection.LeastRecentlyReleased)

@@ -131,6 +131,8 @@ internal static class StructuredTextGenerator
         PlcVarTypeKind.DInt => $"{v.Name} : DINT;",
         PlcVarTypeKind.IntArray => $"{v.Name} : ARRAY[0..{v.ArrayUpperBound}] OF INT;",
         PlcVarTypeKind.BoolArray => $"{v.Name} : ARRAY[0..{v.ArrayUpperBound}] OF BOOL;",
+        PlcVarTypeKind.Byte => $"{v.Name} : BYTE;",
+        PlcVarTypeKind.ByteArray => $"{v.Name} : ARRAY[0..{v.ArrayUpperBound}] OF BYTE;",
         PlcVarTypeKind.Derived => $"{v.Name} : {v.DerivedTypeName};",
         _ => $"{v.Name} : BOOL;"
     };

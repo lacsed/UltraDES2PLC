@@ -70,10 +70,18 @@ foreach (var modelName in modelNames)
         };
         foreach (var (mode, sel) in configs)
         {
+          foreach (var drainK in HarnessConfig.DrainDeadlines)
+          {
             ShieldArtifact art;
             try
             {
-                art = program.GenerateShield(new ShieldGenerationOptions { InterventionMode = mode, FallbackSelection = sel });
+                art = program.GenerateShield(new ShieldGenerationOptions
+                {
+                    InterventionMode = mode,
+                    FallbackSelection = sel,
+                    NonblockingMode = drainK > 0 ? ShieldNonblockingMode.DeadlineDrain : ShieldNonblockingMode.None,
+                    DrainDeadlineScans = drainK > 0 ? drainK : 50
+                });
             }
             catch (Exception ex)
             {
@@ -82,7 +90,7 @@ foreach (var modelName in modelNames)
                 continue;
             }
             var genMs = swGen.Elapsed.TotalMilliseconds;
-            var tag = $"{modelName}_{encName}_{FallbackNames.FallbackName(mode, sel)}";
+            var tag = $"{modelName}_{encName}_{FallbackNames.FallbackName(mode, sel)}" + (drainK > 0 ? $"_dreno{drainK}" : "");
             File.WriteAllText(Path.Combine(stDir, tag + ".st"), art.StructuredText);
             File.WriteAllText(Path.Combine(stDir, tag + "_plcopen.xml"), art.PlcOpenXml);
             File.WriteAllText(Path.Combine(stDir, tag + "_codesys.xml"), art.CodesysXml);
@@ -98,24 +106,30 @@ foreach (var modelName in modelNames)
                 var r = runner.Run();
                 r.GenerationMs = genMs;
                 r.Model = modelName;
+                r.DrainK = drainK;
+                r.DrainExtraBytes = drainK > 0 ? DrainBytes.Extra(art) : 0;
+                r.DrainStates = art.DrainStateCount;
+                r.DrainAttractor = art.DrainAttractorCount;
+                r.DrainMaxRank = art.DrainMaxRank;
                 results.Add(r);
                 Console.WriteLine(r.Line());
             }
+          }
         }
     }
 }
 
 // CSV + JSON
 var csv = new StringBuilder();
-csv.AppendLine("modelo,codificacao,modo,politica,scans,ciclos_concluidos,visitas_marcados,ultimo_ciclo_scan,propostas,propostas_validas,propostas_invalidas,liberadas_como_propostas,bloqueadas,fallback_usado,adiadas,intervencoes,eventos_nc_disparados,sensores_descartados,overflow_fila,acoes_proibidas,divergencias_oraculo,divergencias_mascara,estados_supervisor_visitados,st_bytes,memoria_estado_bytes,estrutura_decisao_bytes,nos_bdd,estados_rastreados,tempo_medio_scan_us,tempo_mediano_scan_us,tempo_p99_scan_us,geracao_ms");
+csv.AppendLine("modelo,codificacao,modo,politica,scans,ciclos_concluidos,visitas_marcados,ultimo_ciclo_scan,propostas,propostas_validas,propostas_invalidas,liberadas_como_propostas,bloqueadas,fallback_usado,adiadas,intervencoes,eventos_nc_disparados,sensores_descartados,overflow_fila,acoes_proibidas,divergencias_oraculo,divergencias_mascara,estados_supervisor_visitados,st_bytes,memoria_estado_bytes,estrutura_decisao_bytes,nos_bdd,estados_rastreados,tempo_medio_scan_us,tempo_mediano_scan_us,tempo_p99_scan_us,geracao_ms,dreno_k,dreno_bytes_extras,dreno_estados,dreno_atrator,dreno_rank_max");
 foreach (var r in results) csv.AppendLine(r.Csv());
 File.WriteAllText(Path.Combine(outDir, "resultados.csv"), csv.ToString());
 File.WriteAllText(Path.Combine(outDir, "resultados.json"), JsonSerializer.Serialize(results, new JsonSerializerOptions { WriteIndented = true }));
 var eventCsv = new StringBuilder();
-eventCsv.AppendLine("modelo,codificacao,modo,politica,evento,controlavel,ocorrencias");
+eventCsv.AppendLine("modelo,codificacao,modo,politica,evento,controlavel,ocorrencias,dreno_k");
 foreach (var r in results)
     foreach (var (name, controllable, count) in r.EventCounts)
-        eventCsv.AppendLine(string.Join(",", new[] { r.Model, r.Encoding, r.Mode, r.Policy, name, controllable ? "1" : "0", count.ToString(CultureInfo.InvariantCulture) }));
+        eventCsv.AppendLine(string.Join(",", new[] { r.Model, r.Encoding, r.Mode, r.Policy, name, controllable ? "1" : "0", count.ToString(CultureInfo.InvariantCulture), r.DrainK.ToString(CultureInfo.InvariantCulture) }));
 File.WriteAllText(Path.Combine(outDir, "eventos.csv"), eventCsv.ToString());
 foreach (var s in summaries) Console.WriteLine(s);
 if (HarnessConfig.Trace is not null) File.WriteAllLines(Path.Combine(outDir, "trace.txt"), HarnessConfig.TraceLines);
@@ -155,6 +169,11 @@ internal sealed class RunResult
     public double MedianScanUs { get; set; }
     public double P99ScanUs { get; set; }
     public double GenerationMs { get; set; }
+    public int DrainK { get; set; }
+    public int DrainExtraBytes { get; set; }
+    public int DrainStates { get; set; }
+    public int DrainAttractor { get; set; }
+    public int DrainMaxRank { get; set; }
     public List<(string Name, bool Controllable, int Count)> EventCounts { get; set; } = [];
 
     public string Line() =>
@@ -166,7 +185,8 @@ internal sealed class RunResult
         Deferred, Interventions, UncontrollableFired, SensorsDiscarded, QueueOverflows, ForbiddenActions, OracleDivergences, MaskDivergences,
         VisitedSupervisorStates, StBytes, StateMemoryBytes, DecisionBytes, BddNodes, TrackedStates,
         MeanScanUs.ToString("F3", CultureInfo.InvariantCulture), MedianScanUs.ToString("F3", CultureInfo.InvariantCulture),
-        P99ScanUs.ToString("F3", CultureInfo.InvariantCulture), GenerationMs.ToString("F1", CultureInfo.InvariantCulture)
+        P99ScanUs.ToString("F3", CultureInfo.InvariantCulture), GenerationMs.ToString("F1", CultureInfo.InvariantCulture),
+        DrainK, DrainExtraBytes, DrainStates, DrainAttractor, DrainMaxRank
     }.Select(x => Convert.ToString(x, CultureInfo.InvariantCulture)));
 }
 
@@ -476,7 +496,46 @@ internal static class HarnessConfig
         }
         return map;
     }
+    // SHIELD_DRAIN: comma-separated K values. 0 means drain off. Default: off only.
+    public static int[] DrainDeadlines = ParseDrain();
+    private static int[] ParseDrain()
+    {
+        var text = Environment.GetEnvironmentVariable("SHIELD_DRAIN");
+        if (string.IsNullOrWhiteSpace(text)) return [0];
+        return text.Split(',', StringSplitOptions.RemoveEmptyEntries).Select(x => int.Parse(x, CultureInfo.InvariantCulture)).ToArray();
+    }
     public static string? Trace = Environment.GetEnvironmentVariable("SHIELD_TRACE");
     public static int TraceScans = 20000;
     public static List<string> TraceLines = [];
+}
+
+
+internal static class DrainBytes
+{
+    // Declared FB variables added by the drain, BOOL=1, BYTE=1, INT=2. Only declaration lines count.
+    public static int Extra(ShieldArtifact art)
+    {
+        var bytes = 0;
+        var text = art.FunctionBlockStructuredText;
+        foreach (var line in text.Split('\n'))
+        {
+            var t = line.Trim();
+            // Declarations have " : "; an assignment has ":=" before any " : ".
+            if (!t.StartsWith("dr_") || !t.Contains(" : ")) continue;
+            var assign = t.IndexOf(":=", StringComparison.Ordinal);
+            if (assign >= 0 && assign < t.IndexOf(" : ", StringComparison.Ordinal)) continue;
+            if (t.StartsWith("dr_node")) bytes += 2;
+            else if (t.StartsWith("dr_hit ") || t.StartsWith("dr_hit:")) bytes += 1;
+            else if (t.StartsWith("dr_prazo") || t.StartsWith("dr_action")) bytes += 2;
+            else if (t.StartsWith("dr_mode") || t.StartsWith("dr_marked")) bytes += 1;
+            else if ((t.StartsWith("dr_comp") || t.StartsWith("dr_off") || t.StartsWith("dr_child")) && t.Contains("ARRAY"))
+            {
+                var open = t.IndexOf("..");
+                var close = t.IndexOf(']', open);
+                var len = int.Parse(t[(open + 2)..close]) + 1;
+                bytes += t.Contains("OF BYTE") ? len : 2 * len;
+            }
+        }
+        return bytes;
+    }
 }

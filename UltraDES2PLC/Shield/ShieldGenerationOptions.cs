@@ -36,6 +36,18 @@ public enum ShieldFallbackSelection
     LeastRecentlyReleased
 }
 
+/// <summary>Additional progress guarantee requested from the shield.</summary>
+public enum ShieldNonblockingMode
+{
+    /// <summary>Safety shield only. The generated ST is unchanged.</summary>
+    None,
+    /// <summary>
+    /// Deadline drain: after <see cref="ShieldGenerationOptions.DrainDeadlineScans"/> completed scans outside the
+    /// marked set, the shield replaces the proposal and the fallback by the drain action of the current state.
+    /// </summary>
+    DeadlineDrain
+}
+
 /// <summary>Configures a single-event-per-scan supervisory function block and its wrapper.</summary>
 public sealed class ShieldGenerationOptions
 {
@@ -78,6 +90,23 @@ public sealed class ShieldGenerationOptions
 
     /// <summary>Queue sensor occurrences in a FIFO. When false, select the first eligible occurrence.</summary>
     public bool EnableEventQueue { get; set; } = true;
+
+    /// <summary>Progress guarantee. Defaults to <see cref="ShieldNonblockingMode.None"/>.</summary>
+    public ShieldNonblockingMode NonblockingMode { get; set; } = ShieldNonblockingMode.None;
+
+    private int _drainDeadlineScans = 50;
+
+    /// <summary>K: completed scans outside the marked set before the drain starts. Default 50.</summary>
+    public int DrainDeadlineScans
+    {
+        get => _drainDeadlineScans;
+        set
+        {
+            ArgumentOutOfRangeException.ThrowIfNegativeOrZero(value);
+            if (value > short.MaxValue) throw new ArgumentOutOfRangeException(nameof(value), "K must fit a 16-bit INT.");
+            _drainDeadlineScans = value;
+        }
+    }
 
     /// <summary>Number of FIFO entries (at least one). Excess occurrences are dropped.</summary>
     public int EventQueueCapacity

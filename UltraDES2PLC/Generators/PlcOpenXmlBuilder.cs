@@ -49,6 +49,15 @@ internal sealed class PlcVarDecl
         ArrayUpperBound = Math.Max(0, capacity - 1)
     };
 
+    public static PlcVarDecl Byte(string name) => new() { Name = name, Kind = PlcVarTypeKind.Byte };
+
+    public static PlcVarDecl ByteArray(string name, int length) => new()
+    {
+        Name = name,
+        Kind = PlcVarTypeKind.ByteArray,
+        ArrayUpperBound = Math.Max(0, length - 1)
+    };
+
     public static PlcVarDecl Derived(string name, string typeName) => new()
     {
         Name = name,
@@ -64,6 +73,8 @@ internal enum PlcVarTypeKind
     DInt,
     IntArray,
     BoolArray,
+    Byte,
+    ByteArray,
     Derived
 }
 
@@ -336,6 +347,13 @@ internal static class PlcOpenXmlBuilder
                             new XAttribute("lower", "0"),
                             new XAttribute("upper", v.ArrayUpperBound.ToString(CultureInfo.InvariantCulture))),
                         new XElement(Tc6 + "baseType", new XElement(Tc6 + "INT")))),
+                PlcVarTypeKind.Byte => new XElement(Tc6 + "type", new XElement(Tc6 + "BYTE")),
+                PlcVarTypeKind.ByteArray => new XElement(Tc6 + "type",
+                    new XElement(Tc6 + "array",
+                        new XElement(Tc6 + "dimension",
+                            new XAttribute("lower", "0"),
+                            new XAttribute("upper", v.ArrayUpperBound.ToString(CultureInfo.InvariantCulture))),
+                        new XElement(Tc6 + "baseType", new XElement(Tc6 + "BYTE")))),
                 PlcVarTypeKind.BoolArray => new XElement(Tc6 + "type",
                     new XElement(Tc6 + "array",
                         new XElement(Tc6 + "dimension",

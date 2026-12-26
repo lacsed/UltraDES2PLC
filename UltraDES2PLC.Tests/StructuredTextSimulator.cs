@@ -357,7 +357,7 @@ internal sealed class StructuredTextSimulator
                         init = Next().Text.Equals("TRUE", StringComparison.OrdinalIgnoreCase);
                     bools[name] = init;
                 }
-                else if (MatchKeyword("INT") || MatchKeyword("DINT"))
+                else if (MatchKeyword("INT") || MatchKeyword("DINT") || MatchKeyword("BYTE") || MatchKeyword("UINT") || MatchKeyword("UDINT"))
                 {
                     var init = 0;
                     if (MatchSym(":="))
@@ -377,7 +377,7 @@ internal sealed class StructuredTextSimulator
                         boolArrays[name] = new bool[hi + 1];
                     else
                     {
-                        ExpectKeyword("INT");
+                        if (!MatchKeyword("INT")) ExpectKeyword("BYTE");
                         intArrays[name] = new int[hi + 1];
                     }
                 }

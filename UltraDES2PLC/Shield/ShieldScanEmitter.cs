@@ -6,7 +6,7 @@ namespace UltraDES2PLC;
 
 /// <summary>Emit one scan: sample inputs, decide one DES ID, then commit it to every automaton.</summary>
 internal sealed class ShieldScanEmitter(DesControlModel model, ShieldGenerationOptions options,
-    ShieldEventInfo[] events, DesAutomatonModel[] automata, string[] observations)
+    ShieldEventInfo[] events, DesAutomatonModel[] automata, string[] observations, ShieldDrainAnalysis? drain = null)
 {
     private readonly StringBuilder _st = new();
 
@@ -42,6 +42,11 @@ internal sealed class ShieldScanEmitter(DesControlModel model, ShieldGenerationO
             foreach (var e in FallbackOrder())
                 _st.AppendLine($"    {e.LastReleasedVariable} := 0;");
         }
+        if (drain is not null)
+        {
+            _st.AppendLine("    dr_prazo := 0;");
+            _st.AppendLine("    dr_mode := FALSE;");
+        }
         if (queue)
         {
             _st.AppendLine("    ev_head := 0;");
@@ -66,6 +71,12 @@ internal sealed class ShieldScanEmitter(DesControlModel model, ShieldGenerationO
         _st.AppendLine("IF NOT RESET THEN");
         var priority = FallbackOrder();
         Decode(priority);
+        if (drain is not null)
+        {
+            Comment("Deadline drain: decide the mode on the beginning-of-scan state, before the event");
+            MarkedTest("    ");
+            _st.AppendLine($"    dr_mode := (dr_prazo >= {options.DrainDeadlineScans}) AND NOT dr_marked;");
+        }
         Arbitrate(priority);
         _st.AppendLine("END_IF;");
 
@@ -111,6 +122,18 @@ internal sealed class ShieldScanEmitter(DesControlModel model, ShieldGenerationO
             }
             if (order.Length > 0)
                 _st.AppendLine("END_IF;");
+        }
+        if (drain is not null)
+        {
+            Comment("Deadline drain: count completed scans outside the marked set, saturated at K");
+            _st.AppendLine("IF NOT RESET THEN");
+            MarkedTest("    ");
+            _st.AppendLine("    IF dr_marked THEN");
+            _st.AppendLine("        dr_prazo := 0;");
+            _st.AppendLine($"    ELSIF dr_prazo < {options.DrainDeadlineScans} THEN");
+            _st.AppendLine("        dr_prazo := dr_prazo + 1;");
+            _st.AppendLine("    END_IF;");
+            _st.AppendLine("END_IF;");
         }
         for (var i = 0; i < automata.Length; i++)
             _st.AppendLine($"{observations[i]} := {automata[i].StateIntVar};");
@@ -211,10 +234,121 @@ internal sealed class ShieldScanEmitter(DesControlModel model, ShieldGenerationO
         }
     }
 
+    private bool MonolithicExplicit => drain is { SupervisorFlagsSuffice: true };
+
+    private void MarkedTest(string indent)
+    {
+        string test;
+        if (MonolithicExplicit)
+        {
+            var sup = model.Supervisors[0];
+            var marked = sup.States.Where(st => st.IsMarked).Select(st => st.BoolVar).ToList();
+            test = marked.Count == 0 ? "FALSE" : string.Join(" OR ", marked);
+        }
+        else
+        {
+            var terms = new List<string>();
+            foreach (var c in automata)
+            {
+                var marked = c.States.Where(st => st.IsMarked).Select(st => st.BoolVar).ToList();
+                if (marked.Count == c.States.Count) continue;
+                terms.Add(marked.Count == 0 ? "FALSE" : marked.Count == 1 ? marked[0] : "(" + string.Join(" OR ", marked) + ")");
+            }
+            test = terms.Count == 0 ? "TRUE" : string.Join(" AND ", terms);
+        }
+        _st.AppendLine($"{indent}dr_marked := {test};");
+    }
+
+    private void DrainLookup(string indent)
+    {
+        if (MonolithicExplicit)
+        {
+            // One-hot supervisor state flags: independent of the 16-bit width of the INT state index.
+            var sup = model.Supervisors[0];
+            _st.AppendLine($"{indent}dr_action := 0;");
+            var groups = new SortedDictionary<int, List<string>>();
+            for (var s = 0; s < drain!.Nodes.Count; s++)
+            {
+                var a = drain.DrainAction[s];
+                if (a == 0) continue;
+                if (!groups.TryGetValue(a, out var list)) groups[a] = list = [];
+                list.Add(sup.States[drain.Nodes[s].Local[0]].BoolVar);
+            }
+            foreach (var (a, list) in groups)
+            {
+                // One term per statement keeps the expression tree shallow for large supervisors.
+                _st.AppendLine($"{indent}dr_hit := {list[0]};");
+                for (var i = 1; i < list.Count; i++)
+                    _st.AppendLine($"{indent}dr_hit := dr_hit OR {list[i]};");
+                _st.AppendLine($"{indent}IF dr_hit THEN");
+                _st.AppendLine($"{indent}    dr_action := {a};");
+                _st.AppendLine($"{indent}END_IF;");
+            }
+            return;
+        }
+        if (model.DirectBdd is null)
+        {
+            // Modular explicit supervisors: conjunction of local state flags of every tracked automaton.
+            _st.AppendLine($"{indent}dr_action := 0;");
+            for (var s = 0; s < drain!.Nodes.Count; s++)
+            {
+                var a = drain.DrainAction[s];
+                if (a == 0) continue;
+                var cond = string.Join(" AND ", automata.Select((c, i) => c.States[drain.Nodes[s].Local[i]].BoolVar));
+                _st.AppendLine($"{indent}IF {cond} THEN");
+                _st.AppendLine($"{indent}    dr_action := {a};");
+                _st.AppendLine($"{indent}END_IF;");
+            }
+            return;
+        }
+        var diagram = ShieldDrainDiagram.Build(drain!);
+        if (diagram.Root < 0)
+        {
+            _st.AppendLine($"{indent}dr_action := {-diagram.Root - 1};");
+            return;
+        }
+        var offsets = new int[diagram.Nodes.Count];
+        var children = new List<int>();
+        for (var i = 0; i < diagram.Nodes.Count; i++)
+        {
+            offsets[i] = children.Count;
+            children.AddRange(diagram.Nodes[i].Children);
+        }
+        for (var i = 0; i < diagram.Nodes.Count; i++)
+        {
+            _st.AppendLine($"{indent}dr_comp[{i}] := {diagram.Nodes[i].Component}; dr_off[{i}] := {offsets[i]};");
+        }
+        for (var i = 0; i < children.Count; i++)
+            _st.AppendLine($"{indent}dr_child[{i}] := {(children[i] < 0 ? "0 - " + (-children[i]) : children[i].ToString())};");
+        _st.AppendLine($"{indent}dr_node := {diagram.Root};");
+        _st.AppendLine($"{indent}WHILE dr_node >= 0 DO");
+        _st.AppendLine($"{indent}    CASE dr_comp[dr_node] OF");
+        for (var i = 0; i < automata.Length; i++)
+        {
+            _st.AppendLine($"{indent}        {i}: dr_node := dr_child[dr_off[dr_node] + {automata[i].StateIntVar}];");
+        }
+        _st.AppendLine($"{indent}    END_CASE;");
+        _st.AppendLine($"{indent}END_WHILE;");
+        _st.AppendLine($"{indent}dr_action := 0 - dr_node - 1;");
+    }
+
     private void Arbitrate(ShieldEventInfo[] priority)
     {
         _st.AppendLine("    IF fired_unc THEN");
         _st.AppendLine("        proposal_deferred := (requested_action <> 0);");
+        if (drain is not null)
+        {
+            _st.AppendLine("    ELSIF dr_mode THEN");
+            Comment("        Drain action replaces the proposal and the fallback; 0 means wait for an uncontrollable event");
+            DrainLookup("        ");
+            var ctrl = events.Where(e => e.IsControllable).OrderBy(e => e.ActionIndex).ToArray();
+            for (var i = 0; i < ctrl.Length; i++)
+            {
+                _st.AppendLine($"        {(i == 0 ? "IF" : "ELSIF")} (dr_action = {ctrl[i].ActionIndex}) AND {ctrl[i].EnabledVariable} THEN");
+                _st.AppendLine($"            active_ev := {ctrl[i].Id};");
+            }
+            if (ctrl.Length > 0) _st.AppendLine("        END_IF;");
+        }
         _st.AppendLine("    ELSIF requested_action <> 0 THEN");
         foreach (var e in priority)
         {

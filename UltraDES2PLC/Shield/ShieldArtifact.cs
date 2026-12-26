@@ -20,6 +20,14 @@ public sealed class ShieldArtifact
         CodesysXml = generator.GenerateXml(Generators.XmlProfile.CodesysV35Sp21, null);
         Events = Array.AsReadOnly(events);
         ObservationVariables = Array.AsReadOnly(observations);
+        if (generator.Drain is { } drain)
+        {
+            DrainStateCount = drain.Nodes.Count;
+            DrainMarkedCount = drain.MarkedCount;
+            DrainAttractorCount = drain.Nodes.Count - drain.UncoveredStates;
+            DrainMaxRank = drain.MaxRank;
+            DrainTable = drain.Nodes.Select((n, i) => (n.Key, n.Marked, drain.Distance[i], drain.DrainAction[i], drain.Rank[i] ?? -1)).ToArray();
+        }
         var plantSet = new HashSet<DesAutomatonModel>(model.Plants);
         Observations = Array.AsReadOnly(model.Supervisors.Concat(model.Plants)
             .Select((a, i) => new ShieldObservationInfo(observations[i], a, plantSet.Contains(a))).ToArray());
@@ -72,6 +80,17 @@ public sealed class ShieldArtifact
     public int BddNodeCount { get; }
     /// <summary>Sum of local state counts across tracked automata, not the product size.</summary>
     public int TrackedStateCount { get; }
+
+    /// <summary>Reachable closed-loop states found by the drain analysis, or zero when the drain is off.</summary>
+    public int DrainStateCount { get; }
+    /// <summary>Marked closed-loop states.</summary>
+    public int DrainMarkedCount { get; }
+    /// <summary>States in the attractor of the marked set.</summary>
+    public int DrainAttractorCount { get; }
+    /// <summary>Largest attractor rank.</summary>
+    public int DrainMaxRank { get; }
+    /// <summary>Per reachable state: component key, marked flag, distance, drain action index (0 = wait), attractor rank (-1 if uncovered).</summary>
+    public IReadOnlyList<(string Key, bool Marked, int Distance, int DrainAction, int Rank)> DrainTable { get; } = [];
 
     /// <summary>Reset input.</summary>
     public string ResetVariable => "RESET";
